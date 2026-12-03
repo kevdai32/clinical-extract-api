@@ -9,3 +9,7 @@ wheels/
 # Virtual environments
 .venv
 .env
+*.xlsx
+*.csv
+.env
+/tmp/ocr_cache

@@ -10,9 +10,12 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi[standard]>=0.165.0",
     "langextract>=1.7.2",
+    "langgraph>=1.2.25",
     "openai>=3.62.2",
+    "openpyxl>=3.1.5",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",
+    "python-multipart>=0.0.34",
 ]
 
 [project.scripts]

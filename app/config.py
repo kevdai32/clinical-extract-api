@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     model_name: str = "qwen3.6:35b-a3b"
     llm_timeout_seconds: float = 120.0
     max_input_chars: int = 20_000
+    ocr_base_url: str = "http://localhost:8001"
 
 @lru_cache
 def get_settings() -> Settings:
