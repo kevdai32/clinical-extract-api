@@ -1,0 +1,672 @@
+import csv
+import io
+
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+
+from app.config import Settings, get_settings
+from app.exporter import flatten_study, to_csv_bytes, to_xlsx_bytes
+from app.main import app
+from app.planner import (
+    IndicationPlanCache,
+    build_ae_prompt,
+    build_baseline_prompt_and_schema,
+    build_endpoints_prompt_and_schema,
+    build_retrieval_queries,
+    sanitize_plan,
+)
+from app.schemas import (
+    AdverseEventRecord,
+    AEArmExtraction,
+    BaselineCovariates,
+    ChunkLookupDecision,
+    CohortRecord,
+    CustomFieldValue,
+    EfficacyEndpoints,
+    EndpointMetric,
+    ExtractionPlan,
+    HarmonizedStudy,
+    HazardRatioMetric,
+    PaperTriage,
+    PlannedField,
+    SafetySummary,
+    StudyAEExtraction,
+    StudyMetadata,
+    StudyMetadataExtraction,
+)
+
+client = TestClient(app)
+
+
+def _sample_nsclc_plan() -> ExtractionPlan:
+    return ExtractionPlan(
+        question="Compare 1L NSCLC IO trials focusing on smoking status, PD-L1 >=50%, pCR, and pneumonitis.",
+        indication_key="nsclc_io",
+        indication_context="1L NSCLC immunotherapy",
+        custom_covariates=[
+            PlannedField(
+                name="pct_never_smoker",
+                label="Never smokers (%)",
+                description="Percentage of never smokers (0-100 float).",
+                value_type="pct",
+                unit="%",
+                synonyms=["never smoker", "non-smoker", "smoking status"],
+                required=True,
+            ),
+            PlannedField(
+                name="pct_pdl1_gte_50",
+                label="PD-L1 TPS >=50% (%)",
+                description="Percentage with PD-L1 TPS >=50% (0-100 float).",
+                value_type="pct",
+                unit="%",
+                synonyms=["PD-L1 >=50%", "TPS >=50%"],
+                required=True,
+            ),
+        ],
+        custom_endpoints=[
+            PlannedField(
+                name="pcr_pct",
+                label="Pathologic complete response (%)",
+                description="Pathologic complete response rate (0-100 float).",
+                value_type="pct",
+                unit="%",
+                synonyms=["pCR", "pathologic complete response"],
+                required=False,
+            ),
+        ],
+        aes_of_interest=["pneumonitis", "hypertension"],
+        baseline_keywords=["smoking", "PD-L1", "histology"],
+        endpoint_keywords=["pCR", "PD-L1"],
+        ae_keywords=["pneumonitis", "immune-mediated"],
+        extra_baseline_instructions=["Sum current and former smokers only if requested."],
+        extra_ae_instructions=["Include pneumonitis even if reported only in prose."],
+    )
+
+
+def test_sanitize_plan_removes_core_collisions_and_duplicates():
+    raw = ExtractionPlan(
+        question="NSCLC test",
+        custom_covariates=[
+            PlannedField(name="median_age_years", label="Age", description="Duplicate of core"),
+            PlannedField(name="Pct Never-Smoker!", label="Never smoker", description="Valid"),
+            PlannedField(name="pct_never_smoker", label="Dup", description="Duplicate custom"),
+        ],
+        custom_endpoints=[
+            PlannedField(name="orr_pct", label="ORR", description="Duplicate of core"),
+            PlannedField(name="pfs_hr", label="PFS HR", description="Duplicate of core HR"),
+            PlannedField(name="pcr_pct", label="pCR", description="Valid custom endpoint"),
+        ],
+        aes_of_interest=["Pneumonitis", "pneumonitis", "Hypertension"],
+    )
+    cleaned = sanitize_plan(raw)
+    assert [f.name for f in cleaned.custom_covariates] == ["pct_never_smoker"]
+    assert [f.name for f in cleaned.custom_endpoints] == ["pcr_pct"]
+    assert cleaned.aes_of_interest == ["Pneumonitis", "Hypertension"]
+
+
+def test_dynamic_prompt_and_schema_compilation():
+    plan = _sample_nsclc_plan()
+    b_prompt, b_schema = build_baseline_prompt_and_schema(plan)
+    e_prompt, e_schema = build_endpoints_prompt_and_schema(plan)
+    ae_prompt = build_ae_prompt(plan)
+    queries = build_retrieval_queries(plan)
+
+    assert "pct_never_smoker" in b_prompt
+    assert "pct_pdl1_gte_50" in b_prompt
+    b_json_schema = b_schema.model_json_schema()
+    assert "arms" in b_json_schema["properties"]
+    cov_defs = b_json_schema["$defs"]["DynamicCustomCovariates"]["properties"]
+    assert "pct_never_smoker" in cov_defs
+    assert "pct_pdl1_gte_50" in cov_defs
+
+    assert "pcr_pct" in e_prompt
+    e_json_schema = e_schema.model_json_schema()
+    ep_defs = e_json_schema["$defs"]["DynamicCustomEndpoints"]["properties"]
+    assert "pcr_pct" in ep_defs
+
+    assert "pneumonitis, hypertension" in ae_prompt
+    assert "smoking" in queries["baseline"].lower()
+    assert "pneumonitis" in queries["ae"].lower()
+
+
+def test_plan_endpoint(monkeypatch):
+    plan = _sample_nsclc_plan()
+
+    async def mock_generate(question, settings, sample_text=None):
+        return plan
+
+    monkeypatch.setattr("app.main.generate_extraction_plan", mock_generate)
+    resp = client.post("/v1/extract/plan", json={"question": plan.question})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["plan"]["indication_context"] == "1L NSCLC immunotherapy"
+    assert [f["name"] for f in body["plan"]["custom_covariates"]] == ["pct_never_smoker", "pct_pdl1_gte_50"]
+
+
+def test_study_start_rejects_invalid_plan_json():
+    resp = client.post(
+        "/v1/extract/study/start",
+        files={"file": ("paper.pdf", b"%PDF-1.4 fake", "application/pdf")},
+        data={"extraction_plan": "{not valid json"},
+    )
+    assert resp.status_code == 422
+    assert "Invalid extraction_plan JSON" in resp.json()["detail"]
+
+
+def test_multi_arm_rct_workflow_with_hr_gap_fill_and_export(monkeypatch):
+    """End-to-end 2-arm RCT test: fuzzy arm matching, HRs, per-arm AEs, gap-fill recovery, and CSV export."""
+    plan = _sample_nsclc_plan()
+
+    pad = "Background study context paragraph. " * 130
+    markdown = "\n\n".join(
+        [
+            f"## Abstract\nPhase 3 trial of Pembrolizumab + Chemo vs Placebo + Chemo in 1L NSCLC (NCT09999999).\n{pad}",
+            f"## Table 1: Baseline Characteristics\nBaseline demographics age male female white asian ECOG stage PD-L1 >=50%.\n{pad}",
+            f"## Table 2: Safety Overview\nAdverse events safety grade 1-2 grade 3 grade 4 fatigue.\n{pad}",
+            f"## Table 3: Efficacy Summary\nObjective response progression-free survival overall survival HR 0.52.\n{pad}",
+            f"## Appendix Table A: Tobacco Exposure\n| Exposure | Pembro+Chemo (n=410) | Placebo+Chemo (n=206) |\n|---|---|---|\n| Lifelong non-users of tobacco | 48 (11.7%) | 25 (12.1%) |\n{pad}",
+            f"## Appendix B: Immune-Mediated & Vascular Events\nPneumonitis occurred in 18 (4.4%) vs 5 (2.5%). Hypertension in 20 (4.9%) vs 8 (4.0%).\n{pad}",
+        ]
+    )
+
+    async def mock_parse_pdf_cached(pdf_bytes, filename, settings):
+        return markdown
+
+    call_log: list[str] = []
+
+    async def mock_call_ollama(system_prompt, user_prompt, schema_cls, settings):
+        name = schema_cls.__name__
+        call_log.append(name)
+
+        if name == "StudyMetadataExtraction":
+            return StudyMetadataExtraction(
+                metadata=StudyMetadata(nct_id="NCT09999999", trial_name="KEYNOTE-TEST", phase="phase 3")
+            )
+
+        if name == "DynamicStudyBaselineExtraction":
+            return schema_cls.model_validate(
+                {
+                    "drug_name": "Pembrolizumab",
+                    "indication": "1L NSCLC",
+                    "phase": "phase 3",
+                    "arms": [
+                        {
+                            "arm_name": "Pembrolizumab + Chemotherapy",
+                            "population": "overall / ITT",
+                            "covariates": {"n_enrolled": 410, "median_age_years": 65.0},
+                            "custom_covariates": {
+                                "pct_never_smoker": None,
+                                "pct_pdl1_gte_50": {
+                                    "value": 32.2,
+                                    "unit": "%",
+                                    "source_quote": "PD-L1 >=50%: 132 (32.2%)",
+                                },
+                            },
+                        },
+                        {
+                            "arm_name": "Placebo + Chemotherapy",
+                            "population": "overall / ITT",
+                            "covariates": {"n_enrolled": 206, "median_age_years": 63.5},
+                            "custom_covariates": {
+                                "pct_never_smoker": None,
+                                "pct_pdl1_gte_50": {
+                                    "value": 34.0,
+                                    "unit": "%",
+                                    "source_quote": "PD-L1 >=50%: 70 (34.0%)",
+                                },
+                            },
+                        },
+                    ],
+                }
+            )
+
+        if name == "DynamicStudyEndpointsExtraction":
+            return schema_cls.model_validate(
+                {
+                    "cohorts": [
+                        {
+                            # Intentionally different arm phrasing to test fuzzy arm matching!
+                            "arm_name": "Pembrolizumab-Combination Group (N=410)",
+                            "population": "overall / ITT",
+                            "assessment_type": "IRC",
+                            "is_subgroup": False,
+                            "endpoints": {
+                                "median_followup_months": 10.5,
+                                "orr_pct": {"value": 47.6, "n": 195, "total_n": 410, "source_quote": "ORR 47.6%"},
+                                "median_pfs_months": {"value": 8.8, "total_n": 410, "source_quote": "mPFS 8.8 mo"},
+                                "pfs_hr": {
+                                    "hr": 0.52,
+                                    "ci_95_low": 0.43,
+                                    "ci_95_high": 0.64,
+                                    "p_value": 0.001,
+                                    "comparator_arm": "Placebo-Combination Group",
+                                    "source_quote": "HR 0.52 (95% CI 0.43-0.64)",
+                                },
+                            },
+                            "custom_endpoints": {"pcr_pct": None},
+                        },
+                        {
+                            "arm_name": "Placebo-Combination Group (N=206)",
+                            "population": "overall / ITT",
+                            "assessment_type": "IRC",
+                            "is_subgroup": False,
+                            "endpoints": {
+                                "median_followup_months": 10.5,
+                                "orr_pct": {"value": 18.9, "n": 39, "total_n": 206, "source_quote": "ORR 18.9%"},
+                                "median_pfs_months": {"value": 4.9, "total_n": 206, "source_quote": "mPFS 4.9 mo"},
+                            },
+                            "custom_endpoints": {"pcr_pct": None},
+                        },
+                    ]
+                }
+            )
+
+        if name == "StudyAEExtraction":
+            if "GAP-FILL TARGET" in system_prompt:
+                return StudyAEExtraction(
+                    arms=[
+                        AEArmExtraction(
+                            arm_name="Pembrolizumab + Chemo",
+                            safety=SafetySummary(
+                                events=[
+                                    AdverseEventRecord(term="Pneumonitis", pct_any_grade=4.4, pct_grade_3_4=2.7),
+                                    AdverseEventRecord(term="Hypertension", pct_any_grade=4.9),
+                                ]
+                            ),
+                        ),
+                        AEArmExtraction(
+                            arm_name="Placebo + Chemo",
+                            safety=SafetySummary(
+                                events=[
+                                    AdverseEventRecord(term="Pneumonitis", pct_any_grade=2.5, pct_grade_3_4=1.0),
+                                    AdverseEventRecord(term="Hypertension", pct_any_grade=4.0),
+                                ]
+                            ),
+                        ),
+                    ]
+                )
+            return StudyAEExtraction(
+                arms=[
+                    AEArmExtraction(
+                        arm_name="Pembrolizumab + Chemo",
+                        safety=SafetySummary(
+                            n_safety_evaluable=405,
+                            events=[AdverseEventRecord(term="Fatigue", pct_any_grade=40.7)],
+                        ),
+                    ),
+                    AEArmExtraction(
+                        arm_name="Placebo + Chemo",
+                        safety=SafetySummary(
+                            n_safety_evaluable=202,
+                            events=[AdverseEventRecord(term="Fatigue", pct_any_grade=38.1)],
+                        ),
+                    ),
+                ]
+            )
+
+        if name == "ChunkLookupDecision":
+            return ChunkLookupDecision(
+                reasoning="Appendix Table A contains Tobacco Exposure and Appendix B has immune/vascular AEs.",
+                selected_chunk_indices=[4, 5],
+                search_terms=["tobacco", "pneumonitis", "hypertension"],
+            )
+
+        if name == "GapFillCustomCovariates":
+            return schema_cls.model_validate(
+                {
+                    "arms": [
+                        {
+                            "arm_name": "Pembrolizumab + Chemotherapy",
+                            "custom_covariates": {
+                                "pct_never_smoker": {
+                                    "value": 11.7,
+                                    "unit": "%",
+                                    "source_quote": "Lifelong non-users of tobacco | 48 (11.7%)",
+                                }
+                            },
+                        },
+                        {
+                            "arm_name": "Placebo + Chemotherapy",
+                            "custom_covariates": {
+                                "pct_never_smoker": {
+                                    "value": 12.1,
+                                    "unit": "%",
+                                    "source_quote": "Lifelong non-users of tobacco | 25 (12.1%)",
+                                }
+                            },
+                        },
+                    ]
+                }
+            )
+
+        raise AssertionError(f"Unexpected schema call: {name}")
+
+    monkeypatch.setattr("app.main.parse_pdf_cached", mock_parse_pdf_cached)
+    monkeypatch.setattr("app.graph._call_ollama_structured", mock_call_ollama)
+
+    start_resp = client.post(
+        "/v1/extract/study/start",
+        files={"file": ("keynote189.pdf", b"%PDF-1.4 mock", "application/pdf")},
+        data={
+            "include_ae": "true",
+            "max_chunks": "3",
+            "extraction_plan": plan.model_dump_json(),
+            "enable_gap_fill": "true",
+        },
+    )
+    assert start_resp.status_code == 200
+    body = start_resp.json()
+
+    assert "ChunkLookupDecision" in call_log
+    assert "GapFillCustomCovariates" in call_log
+    assert body["gap_fill_notes"]
+    assert not any("pct_never_smoker" in w for w in body["warnings"])
+    assert not any("pneumonitis" in w.lower() for w in body["warnings"])
+
+    cohorts = body["study"]["cohorts"]
+    assert len(cohorts) == 2
+    pembro, placebo = cohorts[0], cohorts[1]
+
+    # Verify per-arm baseline + custom covariates + HRs + per-arm safety all matched accurately
+    assert pembro["covariates"]["n_enrolled"] == 410
+    assert placebo["covariates"]["n_enrolled"] == 206
+    assert pembro["custom_covariates"]["pct_never_smoker"]["value"] == 11.7
+    assert placebo["custom_covariates"]["pct_never_smoker"]["value"] == 12.1
+    assert pembro["endpoints"]["pfs_hr"]["hr"] == 0.52
+    assert pembro["safety"]["n_safety_evaluable"] == 405
+    assert placebo["safety"]["n_safety_evaluable"] == 202
+    assert {"Fatigue", "Pneumonitis", "Hypertension"} <= {e["term"] for e in pembro["safety"]["events"]}
+    assert {"Fatigue", "Pneumonitis", "Hypertension"} <= {e["term"] for e in placebo["safety"]["events"]}
+
+    # Export CSV -> check both rows + HR & custom columns
+    review_resp = client.post(
+        f"/v1/extract/study/{body['thread_id']}/review",
+        json={"approved": True, "export_format": "csv"},
+    )
+    assert review_resp.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(review_resp.text)))
+    assert len(rows) == 2
+    assert rows[0]["pfs_hr_value"] == "0.52"
+    assert rows[0]["custom_pct_never_smoker"] == "11.7"
+    assert rows[1]["custom_pct_never_smoker"] == "12.1"
+
+
+def test_auto_plan_triage_and_indication_plan_cache(monkeypatch, tmp_path):
+    """Auto-plan triages paper 1, caches plan by indication_key, and reuses it on paper 2."""
+    test_settings = Settings(plan_cache_dir=str(tmp_path / "plans"), watcher_db_path=str(tmp_path / "watcher.db"))
+    app.dependency_overrides[get_settings] = lambda: test_settings
+
+    plan_gen_calls = 0
+
+    async def mock_parse_pdf_cached(pdf_bytes, filename, settings):
+        return f"## Abstract\nPhase 3 trial in 1L NSCLC with immunotherapy ({filename}). N=300. DFS HR 0.45."
+
+    async def mock_triage(abstract_text, settings):
+        return PaperTriage(
+            indication_key="nsclc_io",
+            indication_label="1L NSCLC immunotherapy",
+            modality_or_drug_class="PD-1/PD-L1 inhibitor",
+            trial_design="multi_arm_rct",
+            expected_arms=["IO + Chemo", "Placebo + Chemo"],
+            suggested_question="Extract smoking history and PD-L1 >=50% for NSCLC IO trials.",
+        )
+
+    async def mock_generate_plan(question, settings, sample_text=None):
+        nonlocal plan_gen_calls
+        plan_gen_calls += 1
+        return _sample_nsclc_plan()
+
+    async def mock_call_ollama(system_prompt, user_prompt, schema_cls, settings):
+        name = schema_cls.__name__
+        if name == "StudyMetadataExtraction":
+            return StudyMetadataExtraction()
+        if name == "DynamicStudyBaselineExtraction":
+            return schema_cls.model_validate(
+                {
+                    "drug_name": "DrugIO",
+                    "indication": "1L NSCLC",
+                    "arms": [
+                        {
+                            "arm_name": "IO + Chemo",
+                            "covariates": {"n_enrolled": 150},
+                            "custom_covariates": {
+                                "pct_never_smoker": {"value": 15.0, "unit": "%"},
+                                "pct_pdl1_gte_50": {"value": 40.0, "unit": "%"},
+                            },
+                        }
+                    ],
+                }
+            )
+        if name == "DynamicStudyEndpointsExtraction":
+            return schema_cls.model_validate(
+                {
+                    "cohorts": [
+                        {
+                            "arm_name": "IO + Chemo",
+                            "endpoints": {
+                                "median_dfs_or_efs_months": {"value": 36.0},
+                                "dfs_or_efs_hr": {"hr": 0.45, "ci_95_low": 0.35, "ci_95_high": 0.58},
+                            },
+                        }
+                    ]
+                }
+            )
+        raise AssertionError(f"Unexpected schema call: {name}")
+
+    monkeypatch.setattr("app.main.parse_pdf_cached", mock_parse_pdf_cached)
+    monkeypatch.setattr("app.graph.triage_paper", mock_triage)
+    monkeypatch.setattr("app.planner.generate_extraction_plan", mock_generate_plan)
+    monkeypatch.setattr("app.graph._call_ollama_structured", mock_call_ollama)
+
+    try:
+        r1 = client.post(
+            "/v1/extract/study/start",
+            files={"file": ("nsclc_1.pdf", b"%PDF-1.4 mock1", "application/pdf")},
+            data={"auto_plan": "true"},
+        )
+        assert r1.status_code == 200
+        b1 = r1.json()
+        assert b1["study"]["triage"]["indication_key"] == "nsclc_io"
+        assert b1["study"]["plan"]["indication_key"] == "nsclc_io"
+        # Adjuvant/DFS-only trial should NOT trigger a false "Both ORR and CR are null" warning!
+        assert not any("ORR" in w for w in b1["warnings"])
+        assert plan_gen_calls == 1
+
+        # Second paper in same indication hits the cached plan without regenerating
+        r2 = client.post(
+            "/v1/extract/study/start",
+            files={"file": ("nsclc_2.pdf", b"%PDF-1.4 mock2", "application/pdf")},
+            data={"auto_plan": "true"},
+        )
+        assert r2.status_code == 200
+        assert plan_gen_calls == 1
+
+        # Verify /v1/plans lists and deletes cached plans
+        list_resp = client.get("/v1/plans")
+        assert list_resp.status_code == 200
+        assert "nsclc_io" in list_resp.json()
+
+        del_resp = client.delete("/v1/plans/nsclc_io")
+        assert del_resp.status_code == 200
+        assert IndicationPlanCache(test_settings.plan_cache_dir).get("nsclc_io") is None
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_exporter_preserves_plan_columns_and_grouped_xlsx_sheets():
+    nsclc_plan = _sample_nsclc_plan()
+    ovarian_plan = ExtractionPlan(
+        question="Ovarian BRCA",
+        indication_key="ovarian_cancer",
+        custom_covariates=[
+            PlannedField(name="pct_brca1", label="BRCA1 (%)", description="BRCA1 mutation rate"),
+        ],
+    )
+    study_a = HarmonizedStudy(
+        drug_name="DrugA",
+        indication="NSCLC",
+        plan=nsclc_plan,
+        cohorts=[
+            CohortRecord(
+                arm_name="DrugA",
+                covariates=BaselineCovariates(n_enrolled=100),
+                endpoints=EfficacyEndpoints(
+                    orr_pct=EndpointMetric(value=50.0),
+                    os_hr=HazardRatioMetric(hr=0.72, ci_95_low=0.58, ci_95_high=0.90),
+                ),
+                custom_covariates={"pct_never_smoker": CustomFieldValue(value=14.0)},
+            )
+        ],
+    )
+    study_b = HarmonizedStudy(
+        drug_name="Olaparib",
+        indication="Ovarian Cancer",
+        plan=ovarian_plan,
+        cohorts=[
+            CohortRecord(
+                arm_name="Olaparib",
+                covariates=BaselineCovariates(n_enrolled=260),
+                endpoints=EfficacyEndpoints(pfs_hr=HazardRatioMetric(hr=0.30, ci_95_low=0.23, ci_95_high=0.41)),
+                custom_covariates={"pct_brca1": CustomFieldValue(value=73.0)},
+            )
+        ],
+    )
+    rows_a, ae_a = flatten_study("nsclc.pdf", study_a)
+    rows_b, ae_b = flatten_study("solo1.pdf", study_b)
+
+    # Heterogeneous CSV union works cleanly without missing-key errors
+    csv_text = to_csv_bytes(rows_a + rows_b).decode("utf-8")
+    headers = next(csv.reader(io.StringIO(csv_text)))
+    assert "custom_pct_never_smoker" in headers
+    assert "custom_pct_brca1" in headers
+    assert "os_hr_value" in headers
+    assert "pfs_hr_value" in headers
+
+    # Grouped XLSX creates per-indication tabs with clean indication-specific columns
+    xlsx_bytes = to_xlsx_bytes(rows_a + rows_b, ae_a + ae_b, group_by_indication=True)
+    wb = load_workbook(io.BytesIO(xlsx_bytes))
+    assert "cohorts" in wb.sheetnames
+    assert "ind_nsclc_io" in wb.sheetnames
+    assert "ind_ovarian_cancer" in wb.sheetnames
+    ov_headers = [cell.value for cell in wb["ind_ovarian_cancer"][1]]
+    assert "custom_pct_brca1" in ov_headers
+    assert "custom_pct_never_smoker" not in ov_headers
+
+
+def test_batch_pdf_cache_roundtrip_and_seed(tmp_path):
+    import json
+
+    import pandas as pd
+
+    from scripts.batch_extract import (
+        _compute_cache_key,
+        _load_pdf_cache,
+        _save_pdf_cache,
+        _seed_cache_from_output_dir,
+    )
+
+    pdf = tmp_path / "trial_a.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake bytes")
+    cache_dir = tmp_path / "out" / ".pdf_cache"
+
+    key = _compute_cache_key(pdf, include_ae=True, query=None, plan=None, auto_plan=True, enable_gap_fill=True)
+    cache_path = cache_dir / f"{key}.json"
+    df_c = pd.DataFrame([{"source_id": "trial_a.pdf", "indication_key": "ovarian_cancer", "n_enrolled": 260}])
+    df_ae = pd.DataFrame([{"source_id": "trial_a.pdf", "term": "Anemia", "pct_any_grade": 39.0}])
+
+    _save_pdf_cache(
+        cache_path,
+        filename="trial_a.pdf",
+        status="OK",
+        cohorts_df=df_c,
+        ae_df=df_ae,
+        warnings=[],
+        gap_fill_notes=[],
+        triage={"indication_key": "ovarian_cancer", "trial_design": "multi_arm_rct"},
+        resolved_plan={"indication_key": "ovarian_cancer", "question": "Ovarian"},
+    )
+    loaded = _load_pdf_cache(cache_path)
+    assert loaded is not None
+    c_out, ae_out, _, _, triage, _, status = loaded
+    assert status == "OK"
+    assert len(c_out) == 1 and int(c_out.iloc[0]["n_enrolled"]) == 260
+    assert len(ae_out) == 1 and ae_out.iloc[0]["term"] == "Anemia"
+    assert triage["indication_key"] == "ovarian_cancer"
+
+    # Also verify seeding from a previous batch_output directory without `.pdf_cache`
+    prev_dir = tmp_path / "prev_out"
+    prev_dir.mkdir()
+    df_c.to_csv(prev_dir / "combined_cohorts.csv", index=False)
+    df_ae.to_csv(prev_dir / "combined_adverse_events.csv", index=False)
+    (prev_dir / "batch_audit.json").write_text(
+        json.dumps([{"file": "trial_a.pdf", "status": "OK", "indication_key": "ovarian_cancer"}]),
+        encoding="utf-8",
+    )
+    fresh_cache_dir = tmp_path / "fresh" / ".pdf_cache"
+    seeded = _seed_cache_from_output_dir(
+        prev_dir,
+        fresh_cache_dir,
+        [pdf],
+        include_ae=True,
+        query=None,
+        plan=None,
+        auto_plan=True,
+        enable_gap_fill=True,
+    )
+    assert seeded == 1
+    assert (fresh_cache_dir / f"{key}.json").exists()
+
+
+def test_subgroup_n_enrolled_inferred_from_n_patients_label_and_endpoint_total():
+    from app.graph import _build_cohorts_from_state
+
+    baseline_raw = {
+        "drug_name": "Pertuzumab",
+        "arms": [
+            {
+                "arm_name": "Pertuzumab + Trastuzumab + Taxane",
+                "population": "ITT (All Patients)",
+                "covariates": {"n_enrolled": 1436, "median_age_years": 54.0},
+            }
+        ],
+    }
+    endpoints_raw = {
+        "cohorts": [
+            {
+                "arm_name": "Pertuzumab + Trastuzumab + Taxane",
+                "population": "ITT (All Patients)",
+                "is_subgroup": False,
+                "endpoints": {"orr_pct": {"value": 79.0}},
+            },
+            {
+                "arm_name": "Pertuzumab + Trastuzumab + Taxane",
+                "population": "HR Positive (n=918)",
+                "is_subgroup": True,
+                "endpoints": {"median_pfs_months": {"value": 20.6}},
+            },
+            {
+                "arm_name": "Pertuzumab + Trastuzumab + Taxane",
+                "population": "No Prior Trastuzumab (n=1,036)",
+                "is_subgroup": True,
+                "endpoints": {"median_pfs_months": {"value": 23.4}},
+            },
+            {
+                "arm_name": "Pertuzumab + Trastuzumab + Docetaxel",
+                "population": "Docetaxel subgroup",
+                "n_patients": 775,
+                "is_subgroup": True,
+                "endpoints": {"median_pfs_months": {"value": 19.4}},
+            },
+            {
+                "arm_name": "Pertuzumab + Trastuzumab + Paclitaxel",
+                "population": "Paclitaxel subgroup",
+                "is_subgroup": True,
+                "endpoints": {"median_pfs_months": {"value": 23.2, "total_n": 588}},
+            },
+        ]
+    }
+    cohorts = _build_cohorts_from_state(None, baseline_raw, endpoints_raw, None)
+    assert [c.covariates.n_enrolled for c in cohorts] == [1436, 918, 1036, 775, 588]
+    # Subgroups must NOT inherit ITT median_age_years
+    assert cohorts[0].covariates.median_age_years == 54.0
+    assert all(c.covariates.median_age_years is None for c in cohorts[1:])

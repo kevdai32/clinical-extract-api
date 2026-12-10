@@ -8,5 +8,12 @@ services:
     environment:
       - LLM_BASE_URL=http://host.docker.internal:11434/v1
       - OCR_BASE_URL=http://host.docker.internal:8001
+    volumes:
+      - ocr_cache:/tmp/ocr_cache
+      - extract_cache:/tmp/clinical_extract_cache
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+volumes:
+  ocr_cache: {}
+  extract_cache: {}

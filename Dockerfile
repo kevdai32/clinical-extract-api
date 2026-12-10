@@ -15,6 +15,8 @@ FROM python:3.12-slim-bookworm AS runtime
 RUN useradd --create-home --shell /bin/bash appuser
 
 WORKDIR /app
+RUN mkdir -p /tmp/ocr_cache /tmp/clinical_extract_cache/plans \
+    && chown -R appuser:appuser /app /tmp/ocr_cache /tmp/clinical_extract_cache
 
 COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 COPY --from=builder --chown=appuser:appuser /app/app /app/app

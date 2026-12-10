@@ -1,11 +1,207 @@
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 AssessmentType = Literal["IRC", "Investigator", "Unspecified"]
 ChunkType = Literal["table", "covariates", "endpoints", "general"]
 ExportFormat = Literal["json", "csv", "xlsx"]
-BranchName = Literal["baseline", "endpoints", "ae"]
+BranchName = Literal["metadata", "baseline", "endpoints", "ae"]
+FieldValueType = Literal["pct", "number", "count", "text", "boolean"]
+TrialDesignType = Literal["single_arm", "multi_arm_rct", "multi_cohort_rct", "other"]
+ReadoutType = Literal[
+    "primary_analysis",
+    "interim_analysis",
+    "updated_followup",
+    "final_os_analysis",
+    "end_of_study",
+    "subgroup_or_exploratory",
+    "unspecified",
+]
+
+
+def _sanitize_field_name(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", raw.strip().lower()).strip("_")
+    if not cleaned:
+        return "custom_field"
+    if cleaned[0].isdigit():
+        cleaned = f"f_{cleaned}"
+    return cleaned
+
+
+class PlannedField(BaseModel):
+    """Specification for a question- or indication-specific field to extract."""
+
+    name: str = Field(
+        ...,
+        description="Canonical snake_case column name (e.g., 'pct_never_smoker', 'pct_baseline_hypertension').",
+    )
+    label: str = Field(
+        ...,
+        description="Human-readable label (e.g., 'Never smokers (%)').",
+    )
+    description: str = Field(
+        ...,
+        description="Exact extraction rule, units, and edge-case handling.",
+    )
+    value_type: FieldValueType = Field(
+        default="pct",
+        description="Expected value representation: 'pct' (0-100 float), 'number', 'count', 'text', or 'boolean'.",
+    )
+    unit: str | None = Field(
+        default=None,
+        description="Unit of measurement if applicable (e.g., '%', 'months', 'mmHg').",
+    )
+    synonyms: list[str] = Field(
+        default_factory=list,
+        description="Alternative terms or table row labels to look for in papers.",
+    )
+    required: bool = Field(
+        default=True,
+        description="If true, the gap-filler will search unread chunks when this field is null.",
+    )
+
+    @field_validator("name")
+    @classmethod
+    def _normalize_name(cls, v: str) -> str:
+        return _sanitize_field_name(v)
+
+
+class ExtractionPlan(BaseModel):
+    """LLM-generated (or user-edited) extraction specification shared across a study or batch."""
+
+    question: str = Field(..., description="User research question or extraction objective.")
+    indication_key: str | None = Field(
+        default=None,
+        description="Optional canonical snake_case indication/modality bucket key used for plan caching.",
+    )
+    indication_context: str | None = Field(
+        default=None,
+        description="Detected indication, drug class, or clinical setting (e.g., '1L NSCLC', 'VEGF TKI').",
+    )
+    custom_covariates: list[PlannedField] = Field(
+        default_factory=list,
+        description="Additional indication- or question-specific baseline covariates beyond the core schema.",
+    )
+    custom_endpoints: list[PlannedField] = Field(
+        default_factory=list,
+        description="Additional efficacy or pharmacodynamic endpoints beyond core ORR/CR/PFS/OS/DoR.",
+    )
+    aes_of_interest: list[str] = Field(
+        default_factory=list,
+        description="Specific adverse events to explicitly search for (e.g., 'hypertension', 'pneumonitis').",
+    )
+    endpoint_focus: str | None = Field(
+        default=None,
+        description="Optional subgroup or assessment guidance for endpoint extraction.",
+    )
+    baseline_keywords: list[str] = Field(
+        default_factory=list,
+        description="Extra retrieval keywords to locate baseline tables/text for this question.",
+    )
+    endpoint_keywords: list[str] = Field(
+        default_factory=list,
+        description="Extra retrieval keywords to locate efficacy/outcome tables/text for this question.",
+    )
+    ae_keywords: list[str] = Field(
+        default_factory=list,
+        description="Extra retrieval keywords to locate safety/toxicity tables/text for this question.",
+    )
+    extra_baseline_instructions: list[str] = Field(
+        default_factory=list,
+        description="Additional extraction rules appended to the baseline prompt.",
+    )
+    extra_endpoint_instructions: list[str] = Field(
+        default_factory=list,
+        description="Additional extraction rules appended to the endpoints prompt.",
+    )
+    extra_ae_instructions: list[str] = Field(
+        default_factory=list,
+        description="Additional extraction rules appended to the AE prompt.",
+    )
+
+
+class CustomFieldValue(BaseModel):
+    """Extracted value and provenance for a planned dynamic covariate or endpoint."""
+
+    value: float | int | str | bool | None = None
+    unit: str | None = None
+    n: int | None = None
+    total_n: int | None = None
+    ci_95_low: float | None = None
+    ci_95_high: float | None = None
+    source_quote: str | None = None
+
+
+class ChunkLookupDecision(BaseModel):
+    """Structured decision produced by the bounded agentic gap-filler node."""
+
+    reasoning: str = Field(
+        ...,
+        description="1-2 concise sentences (under 200 chars) explaining why these unread chunks likely contain the missing fields.",
+    )
+    selected_chunk_indices: list[int] = Field(
+        default_factory=list,
+        description="Up to 3 chunk indices from the unread document outline to inspect.",
+    )
+    search_terms: list[str] = Field(
+        default_factory=list,
+        description="Short exact terms/phrases to scan for across unread chunks.",
+    )
+
+
+class PlanRequest(BaseModel):
+    question: str = Field(
+        ...,
+        min_length=5,
+        max_length=2000,
+        description="Research question or extraction goal (e.g., 'For NSCLC trials, extract smoking history, PD-L1 >=50%, and pneumonitis').",
+    )
+    sample_text: str | None = Field(
+        default=None,
+        max_length=12_000,
+        description="Optional sample abstract or Table 1 excerpt to ground the generated plan.",
+    )
+
+
+class PlanResponse(BaseModel):
+    model_name: str
+    latency_ms: int
+    plan: ExtractionPlan
+
+
+class PaperTriage(BaseModel):
+    """Fast abstract-level classification used to auto-route diverse papers to an indication plan."""
+
+    indication_key: str = Field(
+        ...,
+        description="Canonical snake_case disease/modality bucket (e.g., 'nsclc_io', 'nsclc_egfr', 'her2_breast', 'tnbc_io', 'ovarian_parp', 'mcrpc_radioligand', 'crc_msih', 'pdac', 'follicular_lymphoma', 'aml', 'endometrial_io').",
+    )
+    indication_label: str = Field(
+        ...,
+        description="Human-readable indication and setting (e.g., '1L metastatic nonsquamous NSCLC').",
+    )
+    modality_or_drug_class: str | None = Field(
+        default=None,
+        description="Primary drug class or modality (e.g., 'PD-1/PD-L1 checkpoint inhibitor', 'HER2 antibody', 'EGFR TKI', 'PARP inhibitor', 'radioligand').",
+    )
+    trial_design: TrialDesignType = Field(
+        default="other",
+        description="High-level study design: 'single_arm', 'multi_arm_rct', 'multi_cohort_rct', or 'other'.",
+    )
+    expected_arms: list[str] = Field(
+        default_factory=list,
+        description="Treatment arm or cohort labels mentioned in the abstract.",
+    )
+    suggested_question: str = Field(
+        ...,
+        description="Reusable indication-tailored extraction question covering the key biomarkers, covariates, endpoints, and drug-class AEs for this clinical setting.",
+    )
+
+    @field_validator("indication_key")
+    @classmethod
+    def _normalize_indication_key(cls, v: str) -> str:
+        return _sanitize_field_name(v)
 
 
 class ExtractRequest(BaseModel):
@@ -69,6 +265,40 @@ class ExtractResponse(BaseModel):
     extractions: list[GroundedExtraction]
 
 
+class DosingRegimen(BaseModel):
+    drug_name: str | None = None
+    route: str | None = None  # e.g., "IV", "SC", "PO"
+    dose_amount: str | None = None  # e.g., "1/2/60/30 mg step-up", "5.4 mg/kg"
+    schedule: str | None = None  # e.g., "21-day cycles (Q3W)"
+    cycle_length_days: int | None = None
+    is_step_up_dosing: bool | None = None
+    treatment_duration: str | None = None  # e.g., "8 cycles (up to 17 if PR/SD)", "until progression"
+    source_quote: str | None = None
+
+
+class StudyMetadata(BaseModel):
+    nct_id: str | None = None  # e.g., "NCT02500407"
+    trial_name: str | None = None  # e.g., "GO29781", "DESTINY-Breast03"
+    study_design: str | None = None  # e.g., "single-arm, multicentre, open-label"
+    phase: str | None = None
+    indication: str | None = None
+    line_of_therapy: str | None = None  # e.g., "3L+ (>=2 prior therapies)", "1L"
+    recruitment_start_date: str | None = None  # YYYY-MM-DD or YYYY-MM
+    recruitment_end_date: str | None = None  # YYYY-MM-DD or YYYY-MM
+    data_cutoff_date: str | None = None  # YYYY-MM-DD or YYYY-MM
+    sponsor: str | None = None
+    readout_type: ReadoutType | None = None
+    readout_label: str | None = None  # e.g., "Primary PFS analysis", "Final OS analysis (50-mo follow-up)"
+    publication_year: int | None = None
+
+
+class StudyMetadataExtraction(BaseModel):
+    """Internal schema for Call 0 (trial metadata + dosing regimen)."""
+
+    metadata: StudyMetadata = Field(default_factory=StudyMetadata)
+    regimen: DosingRegimen = Field(default_factory=DosingRegimen)
+
+
 class BaselineCovariates(BaseModel):
     """Flat, analysis-ready baseline features (percentages as 0-100 floats)."""
 
@@ -120,13 +350,28 @@ class EndpointMetric(BaseModel):
     source_quote: str | None = None
 
 
+class HazardRatioMetric(BaseModel):
+    """Comparative time-to-event treatment effect (HR vs control/comparator arm)."""
+
+    hr: float | None = None
+    ci_95_low: float | None = None
+    ci_95_high: float | None = None
+    p_value: float | None = None
+    comparator_arm: str | None = None
+    source_quote: str | None = None
+
+
 class EfficacyEndpoints(BaseModel):
     median_followup_months: float | None = None
     orr_pct: EndpointMetric | None = None
     cr_pct: EndpointMetric | None = None
     median_pfs_months: EndpointMetric | None = None
+    pfs_hr: HazardRatioMetric | None = None
     median_os_months: EndpointMetric | None = None
+    os_hr: HazardRatioMetric | None = None
     median_dor_months: EndpointMetric | None = None
+    median_dfs_or_efs_months: EndpointMetric | None = None
+    dfs_or_efs_hr: HazardRatioMetric | None = None
 
 
 class AdverseEventRecord(BaseModel):
@@ -155,38 +400,109 @@ class CohortRecord(BaseModel):
     is_subgroup: bool = False
     covariates: BaselineCovariates = Field(default_factory=BaselineCovariates)
     endpoints: EfficacyEndpoints = Field(default_factory=EfficacyEndpoints)
+    regimen: DosingRegimen | None = None
     safety: SafetySummary | None = None
+    custom_covariates: dict[str, CustomFieldValue] = Field(default_factory=dict)
+    custom_endpoints: dict[str, CustomFieldValue] = Field(default_factory=dict)
 
 
-class StudyBaselineExtraction(BaseModel):
-    """Internal schema for Call 1 (metadata + baseline table)."""
+class EndpointCohortExtraction(BaseModel):
+    """Focused per-cohort schema for Call 2 (efficacy endpoints only)."""
 
-    drug_name: str | None = None
-    indication: str | None = None
-    phase: str | None = None
+    arm_name: str
+    population: str = Field(default="overall / ITT")
+    n_patients: int | None = Field(
+        default=None,
+        description="Sample size N for this treatment arm or subgroup (e.g., 918 for 'HR Positive (n=918)').",
+    )
+    assessment_type: AssessmentType = Field(default="Unspecified")
+    is_subgroup: bool = False
+    endpoints: EfficacyEndpoints = Field(default_factory=EfficacyEndpoints)
+
+
+class BaselineArmExtraction(BaseModel):
+    """Baseline covariates for a single treatment arm or study cohort."""
+
     arm_name: str = Field(default="Primary Arm")
     population: str = Field(default="overall / ITT")
     covariates: BaselineCovariates = Field(default_factory=BaselineCovariates)
 
 
+class StudyBaselineExtraction(BaseModel):
+    """Internal schema for Call 1 (study header + baseline table across all arms/cohorts)."""
+
+    drug_name: str | None = None
+    indication: str | None = None
+    phase: str | None = None
+    arms: list[BaselineArmExtraction] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_legacy_single_arm(cls, data: Any) -> Any:
+        """Accept legacy single-arm payloads ({arm_name, covariates}) and wrap them into `arms`."""
+        if isinstance(data, dict) and "arms" not in data and (
+            "covariates" in data or "arm_name" in data or "custom_covariates" in data
+        ):
+            arm: dict[str, Any] = {
+                "arm_name": data.get("arm_name") or "Primary Arm",
+                "population": data.get("population") or "overall / ITT",
+                "covariates": data.get("covariates") or {},
+            }
+            if "custom_covariates" in data:
+                arm["custom_covariates"] = data["custom_covariates"]
+            return {
+                "drug_name": data.get("drug_name"),
+                "indication": data.get("indication"),
+                "phase": data.get("phase"),
+                "arms": [arm],
+            }
+        return data
+
+
 class StudyEndpointsExtraction(BaseModel):
     """Internal schema for Call 2 (efficacy cohorts/arms)."""
 
-    cohorts: list[CohortRecord] = Field(default_factory=list)
+    cohorts: list[EndpointCohortExtraction] = Field(default_factory=list)
+
+
+class AEArmExtraction(BaseModel):
+    """Safety summary and AE list for a single treatment arm or safety cohort."""
+
+    arm_name: str = Field(default="Primary Arm")
+    population: str = Field(default="safety population")
+    safety: SafetySummary = Field(default_factory=SafetySummary)
 
 
 class StudyAEExtraction(BaseModel):
-    """Internal schema for Call 3 (safety summary + AE table)."""
+    """Internal schema for Call 3 (safety summary + AE table across all arms)."""
 
-    arm_name: str = Field(default="Primary Arm")
-    safety: SafetySummary = Field(default_factory=SafetySummary)
+    arms: list[AEArmExtraction] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_legacy_single_arm(cls, data: Any) -> Any:
+        """Accept legacy single-arm payloads ({arm_name, safety}) and wrap them into `arms`."""
+        if isinstance(data, dict) and "arms" not in data and ("safety" in data or "arm_name" in data):
+            return {
+                "arms": [
+                    {
+                        "arm_name": data.get("arm_name") or "Primary Arm",
+                        "population": data.get("population") or "safety population",
+                        "safety": data.get("safety") or {},
+                    }
+                ]
+            }
+        return data
 
 
 class HarmonizedStudy(BaseModel):
     drug_name: str | None = None
     indication: str | None = None
     phase: str | None = None
+    metadata: StudyMetadata = Field(default_factory=StudyMetadata)
     cohorts: list[CohortRecord] = Field(default_factory=list)
+    triage: PaperTriage | None = None
+    plan: ExtractionPlan | None = None
 
 
 class StudyExtractResponse(BaseModel):
@@ -204,7 +520,7 @@ class ReviewRequest(BaseModel):
         description="Targeted correction instructions if approved=False.",
     )
     retry_targets: list[BranchName] = Field(
-        default_factory=lambda: ["baseline", "endpoints"],
+        default_factory=lambda: ["metadata", "baseline", "endpoints"],
         description="Branches to re-run when approved=False.",
     )
     export_format: ExportFormat = Field(
@@ -218,4 +534,5 @@ class WorkflowResponse(BaseModel):
     source_id: str
     status: Literal["needs_review", "approved"]
     warnings: list[str] = Field(default_factory=list)
+    gap_fill_notes: list[str] = Field(default_factory=list)
     study: HarmonizedStudy

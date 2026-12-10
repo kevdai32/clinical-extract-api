@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Clinical Extract Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">CE</div>
+      <div>
+        <div class="brand-title">Clinical Extract Studio</div>
+        <div class="brand-sub">Trial Discovery · Multi-Judge Screening · Structured Extraction</div>
+      </div>
+    </div>
+
+    <nav class="nav-tabs" role="tablist">
+      <button class="nav-tab active" data-tab="watches" type="button">Study Watches</button>
+      <button class="nav-tab" data-tab="pdf" type="button">Extract PDF</button>
+      <button class="nav-tab" data-tab="plans" type="button">Indication Plans</button>
+    </nav>
+
+    <div class="status-pills">
+      <div class="model-switcher">
+        <select id="activeModelSelect" class="model-select" title="Active AI model for search, screening, and extraction">
+          <option value="">Loading models…</option>
+        </select>
+        <button id="btnApiSettings" class="btn btn-sm" type="button" title="Specify any model ID and configure Gemini, OpenAI, Anthropic, or custom API keys">Models &amp; Keys</button>
+      </div>
+      <div id="serviceStatus" class="status-pills">
+        <span class="pill"><span class="dot"></span> Connecting…</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="globalBanner"></div>
+
+    <!-- TAB 1: STUDY WATCHES -->
+    <section id="tab-watches" class="tab-panel active">
+      <div class="watch-layout">
+        <!-- Left Sidebar: Saved Watches -->
+        <aside class="card">
+          <div class="card-header">
+            <h2 class="card-title">Saved Watches</h2>
+            <button id="btnShowCreateWatch" class="btn btn-primary btn-sm" type="button">+ New Watch</button>
+          </div>
+          <div id="watchList" class="watch-list">
+            <div class="empty-state">Loading watches…</div>
+          </div>
+        </aside>
+
+        <!-- Right Main Area: Create Form or Active Watch -->
+        <div id="watchWorkspace">
+          <!-- Create Watch Panel -->
+          <div id="createWatchCard" class="card" style="display:none;">
+            <div class="card-header">
+              <h2 class="card-title">Create New Study Watch</h2>
+              <button id="btnCancelCreateWatch" class="btn btn-sm" type="button">Cancel</button>
+            </div>
+            <div class="card-body">
+              <form id="createWatchForm">
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="wName">Watch Name</label>
+                    <input id="wName" type="text" required placeholder="e.g., 1L HER2+ Breast Cancer" />
+                  </div>
+                  <div class="field">
+                    <label for="wIndication">Clinical Indication (Plain English)</label>
+                    <input id="wIndication" type="text" required placeholder="e.g., first-line HER2-positive metastatic breast cancer" />
+                    <span class="field-hint">Search queries, CT.gov condition, and extraction schema are generated automatically.</span>
+                  </div>
+
+                  <div class="field full">
+                    <label for="wSearchInstructions">Search &amp; Screening Prompt (optional)</label>
+                    <textarea id="wSearchInstructions" rows="2" placeholder="Direct what trials to find and what judges should include or exclude — e.g., 'Focus on Phase 2/3 trials of anti-HER2 ADCs or pertuzumab combinations; exclude biosimilars and single-center observational studies.'"></textarea>
+                  </div>
+
+                  <div class="field full">
+                    <label for="wExtractionQuestion">Extraction Prompt (optional)</label>
+                    <textarea id="wExtractionQuestion" rows="2" placeholder="Specify exact covariates, subgroups, endpoints, and AEs to extract — e.g., 'Extract HR+ %, visceral metastases %, median PFS/OS with HRs, 12-month PFS, and LVEF decline / ILD.' Leave blank to auto-generate."></textarea>
+                  </div>
+
+                  <div class="field">
+                    <label for="wStartDate">Start Date (optional)</label>
+                    <input id="wStartDate" type="date" />
+                    <span class="field-hint">Leave blank to pull from all history.</span>
+                  </div>
+                  <div class="field">
+                    <label for="wEndDate">Cutoff / End Date (optional)</label>
+                    <input id="wEndDate" type="date" />
+                    <span class="field-hint">Leave blank for up to today.</span>
+                  </div>
+
+                  <div class="field">
+                    <label for="wMaxResults">Page Size (Max Results per Source per Page)</label>
+                    <input id="wMaxResults" type="number" min="1" max="100" value="25" />
+                  </div>
+                  <div class="field">
+                    <label for="wTargetRelevant">Target Relevant Trials (Auto-Paginate Deep Search)</label>
+                    <select id="wTargetRelevant">
+                      <option value="">Single pass (1 page per source)</option>
+                      <option value="15">Keep searching until 15 relevant trials</option>
+                      <option value="25">Keep searching until 25 relevant trials</option>
+                      <option value="50">Keep searching until 50 relevant trials</option>
+                      <option value="100">Keep searching until 100 relevant trials</option>
+                    </select>
+                  </div>
+                  <div class="field full">
+                    <label for="wReadoutPolicy">Multiple Trial Readouts</label>
+                    <select id="wReadoutPolicy">
+                      <option value="all" selected>Keep all readouts &amp; tag LATEST (recommended)</option>
+                      <option value="latest_only">Latest / most updated readout only</option>
+                      <option value="primary_only">Primary readout only</option>
+                    </select>
+                  </div>
+
+                  <div class="field full">
+                    <label>Literature &amp; Trial Sources</label>
+                    <div class="check-row">
+                      <label class="check-chip"><input type="checkbox" name="wSources" value="europe_pmc" checked /> Europe PMC</label>
+                      <label class="check-chip"><input type="checkbox" name="wSources" value="pubmed" checked /> PubMed</label>
+                      <label class="check-chip"><input type="checkbox" name="wSources" value="clinicaltrials" checked /> ClinicalTrials.gov (+ linked papers)</label>
+                    </div>
+                  </div>
+
+                  <div class="field full">
+                    <label>AI Screening Judge Panel (Ordered Dropdowns — Local Ollama &amp; Configured Cloud Models)</label>
+                    <div id="judgeModelsContainer" class="form-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;">
+                      <div class="field">
+                        <label for="wJudge1" class="study-sub">Judge 1 (Primary)</label>
+                        <select id="wJudge1" name="wJudgeSlot"><option value="">Loading models…</option></select>
+                      </div>
+                      <div class="field">
+                        <label for="wJudge2" class="study-sub">Judge 2 (Dual-screen, optional)</label>
+                        <select id="wJudge2" name="wJudgeSlot"><option value="">(None)</option></select>
+                      </div>
+                      <div class="field">
+                        <label for="wJudge3" class="study-sub">Judge 3 (Tie-breaker, optional)</label>
+                        <select id="wJudge3" name="wJudgeSlot"><option value="">(None)</option></select>
+                      </div>
+                    </div>
+                    <span class="field-hint">Pick 1–3 distinct models in order for PRISMA-style sequential dual-screening + tie-breaker, or leave Judge 1 blank to use the active top-bar model.</span>
+                  </div>
+
+                  <div class="field">
+                    <label for="wConsensus">Judge Consensus Rule</label>
+                    <select id="wConsensus">
+                      <option value="majority" selected>Majority (2+1 tie-breaker)</option>
+                      <option value="unanimous">Unanimous (strictest)</option>
+                      <option value="any">Any judge accepts (highest recall)</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label>Workflow Mode</label>
+                    <div class="check-row">
+                      <label class="check-chip"><input id="wDigestOnly" type="checkbox" checked /> Screen first, then click Extract</label>
+                      <label class="check-chip"><input id="wOpenAccessOnly" type="checkbox" /> Open-access only</label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="btn-group" style="margin-top:18px;">
+                  <button id="btnSubmitWatch" class="btn btn-primary" type="submit">Create Study Watch</button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <!-- Active Watch Detail -->
+          <div id="activeWatchCard" class="card">
+            <div class="empty-state">Select a watch on the left or click <strong>+ New Watch</strong> to begin.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: QUICK PDF EXTRACTOR -->
+    <section id="tab-pdf" class="tab-panel">
+      <div class="card" style="margin-bottom:20px;">
+        <div class="card-header">
+          <h2 class="card-title">Upload &amp; Extract Clinical Trial PDFs</h2>
+          <span class="pill info">Supports single-arm, 2-arm RCTs, multi-cohort RCTs &amp; subgroups</span>
+        </div>
+        <div class="card-body">
+          <div id="pdfDropzone" class="dropzone">
+            <input id="pdfFileInput" type="file" accept=".pdf,application/pdf" multiple style="display:none;" />
+            <div class="dropzone-title">Drop clinical trial PDF(s) here, or click to browse</div>
+            <div class="dropzone-sub">Works with NEJM, Lancet, JCO, Annals of Oncology, or any clinical trial manuscript PDF.</div>
+            <div id="selectedFilesList" class="badge-row" style="justify-content:center; margin-top:10px;"></div>
+          </div>
+
+          <div class="form-grid" style="margin-top:16px;">
+            <div class="field full">
+              <label for="pdfQuestion">Research Question / Specific Fields to Extract (optional)</label>
+              <textarea id="pdfQuestion" rows="2" placeholder="Leave blank to auto-detect the indication and extract key biomarkers, covariates, PFS/OS/HRs, and drug-class AEs — or specify custom fields (e.g., 'Extract HR+ status, visceral disease, 12-mo PFS, and LVEF decline')."></textarea>
+            </div>
+            <div class="field full">
+              <div class="check-row">
+                <label class="check-chip"><input id="pdfAutoPlan" type="checkbox" checked /> Auto-detect indication &amp; tailored fields</label>
+                <label class="check-chip"><input id="pdfIncludeAe" type="checkbox" checked /> Extract Adverse Events</label>
+                <label class="check-chip"><input id="pdfGapFill" type="checkbox" checked /> Agentic gap-fill for missing fields</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="btn-group" style="margin-top:16px;">
+            <button id="btnRunPdfExtract" class="btn btn-primary" type="button" disabled>Extract Selected PDF(s)</button>
+            <button id="btnClearPdfFiles" class="btn" type="button">Clear</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="pdfResultsContainer"></div>
+    </section>
+
+    <!-- TAB 3: SAVED INDICATION PLANS -->
+    <section id="tab-plans" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Cached Indication Extraction Plans</h2>
+          <button id="btnRefreshPlans" class="btn btn-sm" type="button">Refresh</button>
+        </div>
+        <div class="card-body">
+          <p class="field-hint" style="margin-top:0;">
+            When auto-plan is enabled, each clinical indication gets a reusable extraction schema (custom covariates, endpoints, and drug-class AEs) so all trials in the same disease share aligned Excel columns.
+          </p>
+          <div id="plansContainer" class="plans-grid">
+            <div class="empty-state">Loading cached plans…</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Hidden file input for per-row PDF upload on paywalled watch studies -->
+  <input id="rowPdfUploadInput" type="file" accept=".pdf,application/pdf" style="display:none;" />
+
+  <!-- API Keys & Cloud Provider Modal -->
+  <div id="apiSettingsModal" class="modal-center">
+    <div class="modal-dialog" role="dialog" aria-modal="true">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Models &amp; External API Settings</h3>
+          <div class="study-sub">Models are fetched dynamically from your configured provider APIs — or specify any exact model ID below.</div>
+        </div>
+        <button id="btnCloseApiSettings" class="btn btn-sm" type="button">Close</button>
+      </div>
+      <div class="card-body">
+        <form id="apiSettingsForm">
+          <div class="form-grid">
+            <div class="field">
+              <label for="apiSpecProvider">Specify Model Provider (optional)</label>
+              <select id="apiSpecProvider">
+                <option value="gemini">Google Gemini</option>
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic Claude</option>
+                <option value="openai_compatible">Custom OpenAI-Compatible</option>
+                <option value="ollama">Local Ollama</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="apiSpecModel">Model ID to Activate / Save (optional)</label>
+              <input id="apiSpecModel" type="text" placeholder="e.g., gemini-4-hydrogen, gpt-4.1, claude-sonnet-4-5" />
+            </div>
+            <div class="field full" id="savedModelsRow" style="display:none;">
+              <label>Your Saved Models</label>
+              <div id="savedModelsChips" class="badge-row"></div>
+            </div>
+
+            <div class="field full">
+              <label for="apiGeminiKey">Google Gemini API Key <span id="statusGeminiKey" class="study-sub"></span></label>
+              <input id="apiGeminiKey" type="password" autocomplete="off" placeholder="AIza… (leave blank to keep existing)" />
+            </div>
+            <div class="field full">
+              <label for="apiOpenaiKey">OpenAI API Key <span id="statusOpenaiKey" class="study-sub"></span></label>
+              <input id="apiOpenaiKey" type="password" autocomplete="off" placeholder="sk-… (leave blank to keep existing)" />
+            </div>
+            <div class="field full">
+              <label for="apiAnthropicKey">Anthropic Claude API Key <span id="statusAnthropicKey" class="study-sub"></span></label>
+              <input id="apiAnthropicKey" type="password" autocomplete="off" placeholder="sk-ant-… (leave blank to keep existing)" />
+            </div>
+            <div class="field">
+              <label for="apiCustomBaseUrl">Custom OpenAI-Compatible Base URL</label>
+              <input id="apiCustomBaseUrl" type="text" placeholder="e.g., https://api.groq.com/openai/v1" />
+            </div>
+            <div class="field">
+              <label for="apiCustomKey">Custom Endpoint API Key <span id="statusCustomKey" class="study-sub"></span></label>
+              <input id="apiCustomKey" type="password" autocomplete="off" placeholder="API key (leave blank to keep existing)" />
+            </div>
+          </div>
+          <div class="btn-group" style="margin-top:16px;">
+            <button id="btnSaveApiSettings" class="btn btn-primary" type="submit">Save Settings</button>
+            <span class="field-hint">Keys are stored locally only (chmod 600). Saving an API key auto-discovers available models from that provider.</span>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Study Detail Drawer -->
+  <div id="studyDrawerBackdrop" class="modal-backdrop">
+    <div class="drawer" role="dialog" aria-modal="true">
+      <div class="drawer-header">
+        <div>
+          <h3 id="drawerTitle" class="card-title">Study Details</h3>
+          <div id="drawerSub" class="study-sub" style="margin-top:3px;"></div>
+        </div>
+        <button id="btnCloseDrawer" class="btn btn-sm" type="button">Close</button>
+      </div>
+      <div id="drawerBody" class="drawer-body"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

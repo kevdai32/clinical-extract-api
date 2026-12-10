@@ -5,11 +5,18 @@ build/
 dist/
 wheels/
 *.egg-info
+batch_output/
 
 # Virtual environments
 .venv
 .env
 *.xlsx
 *.csv
-.env
+*.pdf
+*.db
+watch_pdfs/
+her2_trial_pdfs/
+.cache/
+llm_config.json
 /tmp/ocr_cache
+.DS_Store

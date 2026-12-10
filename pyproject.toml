@@ -1,7 +1,7 @@
 [project]
 name = "clinical-extract-api"
 version = "0.1.0"
-description = "Add your description here"
+description = "Agentic clinical trial discovery, multi-LLM screening, and structured extraction studio (REST API, Web UI, CLI & MCP server)"
 readme = "README.md"
 authors = [
     { name = "kevin", email = "kevdai32@gmail.com" }
@@ -15,6 +15,7 @@ dependencies = [
     "openpyxl>=3.1.5",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",
+    "pypdf>=7.3.1",
     "python-multipart>=0.0.34",
 ]
 
