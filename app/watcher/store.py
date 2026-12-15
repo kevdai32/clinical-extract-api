@@ -11,8 +11,11 @@ from app.schemas import ExtractionPlan, HarmonizedStudy
 from app.watcher.models import (
     DiscoveredStatus,
     DiscoveredStudyRecord,
+    JobStatus,
     JudgeVote,
     WatchCreateRequest,
+    WatchJobRecord,
+    WatchRunResult,
     WatchSubscription,
     WatchUpdateRequest,
     _CandidateStudy,
@@ -105,6 +108,25 @@ class StudyWatchStore:
                     discovered_at TEXT NOT NULL,
                     extracted_at TEXT,
                     UNIQUE(watch_id, dedup_key),
+                    FOREIGN KEY(watch_id) REFERENCES watches(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS watch_jobs (
+                    id TEXT PRIMARY KEY,
+                    watch_id TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    phase TEXT NOT NULL DEFAULT '',
+                    current_step INTEGER NOT NULL DEFAULT 0,
+                    total_steps INTEGER NOT NULL DEFAULT 0,
+                    current_item TEXT,
+                    logs_json TEXT NOT NULL DEFAULT '[]',
+                    result_json TEXT,
+                    error_message TEXT,
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    started_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    finished_at TEXT,
                     FOREIGN KEY(watch_id) REFERENCES watches(id) ON DELETE CASCADE
                 );
                 """
@@ -488,6 +510,170 @@ class StudyWatchStore:
                     (int(flag) if flag is not None else None, rec_id),
                 )
         return updates
+
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row) -> WatchJobRecord:
+        result = WatchRunResult.model_validate_json(row["result_json"]) if row["result_json"] else None
+        return WatchJobRecord(
+            id=row["id"],
+            watch_id=row["watch_id"],
+            operation=row["operation"],
+            status=row["status"],
+            phase=row["phase"] or "",
+            current_step=int(row["current_step"] or 0),
+            total_steps=int(row["total_steps"] or 0),
+            current_item=row["current_item"],
+            logs=json.loads(row["logs_json"] or "[]"),
+            result=result,
+            error_message=row["error_message"],
+            cancel_requested=bool(row["cancel_requested"]),
+            started_at=row["started_at"],
+            updated_at=row["updated_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def create_job(self, watch_id: str, operation: str, job_id: str | None = None) -> WatchJobRecord:
+        jid = job_id or str(uuid.uuid4())
+        now = _utc_now()
+        init_logs = [f"[{now[11:19]}] Queued: {operation}"]
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO watch_jobs (
+                    id, watch_id, operation, status, phase, current_step, total_steps, current_item,
+                    logs_json, result_json, error_message, cancel_requested, started_at, updated_at, finished_at
+                ) VALUES (?, ?, ?, 'queued', 'Queued', 0, 0, NULL, ?, NULL, NULL, 0, ?, ?, NULL)
+                """,
+                (jid, watch_id, operation, json.dumps(init_logs), now, now),
+            )
+        return self.get_job(jid)  # type: ignore[return-value]
+
+    def get_job(self, job_id: str) -> WatchJobRecord | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM watch_jobs WHERE id = ?", (job_id,)).fetchone()
+        return self._row_to_job(row) if row else None
+
+    def get_latest_job_for_watch(self, watch_id: str) -> WatchJobRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM watch_jobs WHERE watch_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                (watch_id,),
+            ).fetchone()
+        return self._row_to_job(row) if row else None
+
+    def list_jobs(self, watch_id: str | None = None, limit: int = 20) -> list[WatchJobRecord]:
+        with self._connect() as conn:
+            if watch_id:
+                rows = conn.execute(
+                    "SELECT * FROM watch_jobs WHERE watch_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?",
+                    (watch_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM watch_jobs ORDER BY started_at DESC, rowid DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        status: JobStatus | None = None,
+        phase: str | None = None,
+        current_step: int | None = None,
+        total_steps: int | None = None,
+        current_item: str | None = ...,  # type: ignore[assignment]
+        logs: list[str] | None = None,
+        result: WatchRunResult | None = None,
+        error_message: str | None = None,
+        finished_at: str | None = None,
+    ) -> None:
+        fields: list[str] = ["updated_at = ?"]
+        values: list[object] = [_utc_now()]
+        if status is not None:
+            fields.append("status = ?")
+            values.append(status)
+        if phase is not None:
+            fields.append("phase = ?")
+            values.append(phase)
+        if current_step is not None:
+            fields.append("current_step = ?")
+            values.append(current_step)
+        if total_steps is not None:
+            fields.append("total_steps = ?")
+            values.append(total_steps)
+        if current_item is not ...:
+            fields.append("current_item = ?")
+            values.append(current_item)
+        if logs is not None:
+            fields.append("logs_json = ?")
+            values.append(json.dumps(logs[-50:]))
+        if result is not None:
+            fields.append("result_json = ?")
+            values.append(result.model_dump_json())
+        if error_message is not None:
+            fields.append("error_message = ?")
+            values.append(error_message)
+        if finished_at is not None:
+            fields.append("finished_at = ?")
+            values.append(finished_at)
+        values.append(job_id)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE watch_jobs SET {', '.join(fields)} WHERE id = ?", values)
+
+    def request_job_cancel(self, watch_id: str) -> WatchJobRecord | None:
+        now = _utc_now()
+        job = self.get_latest_job_for_watch(watch_id)
+        if not job:
+            return None
+        if job.status in {"queued", "running"}:
+            logs = [*job.logs, f"[{now[11:19]}] Cancel requested — stopping cleanly after current step…"][-50:]
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE watch_jobs
+                    SET cancel_requested = 1, phase = 'Stopping after current item…', logs_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(logs), now, job.id),
+                )
+        return self.get_job(job.id)
+
+    def has_cancel_requested(self, watch_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT cancel_requested FROM watch_jobs
+                WHERE watch_id = ? AND status IN ('queued', 'running')
+                ORDER BY started_at DESC, rowid DESC LIMIT 1
+                """,
+                (watch_id,),
+            ).fetchone()
+        return bool(row and row["cancel_requested"])
+
+    def recover_interrupted_jobs(self) -> int:
+        """Mark any jobs left in queued/running state after a process restart as cancelled."""
+        now = _utc_now()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, logs_json FROM watch_jobs WHERE status IN ('queued', 'running')"
+            ).fetchall()
+            for r in rows:
+                logs = json.loads(r["logs_json"] or "[]")
+                logs.append(
+                    f"[{now[11:19]}] Server restarted mid-run — saved judge votes and extracted trials are preserved; click Resume to continue."
+                )
+                conn.execute(
+                    """
+                    UPDATE watch_jobs
+                    SET status = 'cancelled', phase = 'Interrupted by restart', logs_json = ?,
+                        error_message = 'Interrupted by server restart', updated_at = ?, finished_at = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(logs[-50:]), now, now, r["id"]),
+                )
+        return len(rows)
 
 
 def _record_rank_key(rec: DiscoveredStudyRecord) -> tuple[int, str, str, float, int]:

@@ -1,14 +1,16 @@
+import asyncio
 import json
 import logging
 import secrets
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
 import httpx
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from langgraph.types import Command
 
@@ -45,6 +47,8 @@ from app.watcher import (
     DiscoveredStudyRecord,
     StudyWatchStore,
     WatchCreateRequest,
+    WatchJobAccepted,
+    WatchJobRecord,
     WatchProgressState,
     WatchRunResult,
     WatchSubscription,
@@ -61,7 +65,21 @@ from app.watcher import (
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger("clinical_extract_api")
 
-app = FastAPI(title="Clinical Extraction API", version="0.2.0")
+_BACKGROUND_JOB_TASKS: set[asyncio.Task] = set()
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        recovered = StudyWatchStore(get_settings().watcher_db_path).recover_interrupted_jobs()
+        if recovered:
+            logger.info("Recovered %d interrupted watch job(s) from prior run.", recovered)
+    except Exception:
+        logger.debug("Skipping startup job recovery check.", exc_info=True)
+    yield
+
+
+app = FastAPI(title="Clinical Extraction API", version="0.2.0", lifespan=_lifespan)
 
 _STATIC_DIR = Path(__file__).parent / "static"
 if _STATIC_DIR.exists():
@@ -585,14 +603,63 @@ async def delete_watch(
     return {"status": "deleted", "watch_id": watch_id}
 
 
+def _spawn_background_job(coro, store: StudyWatchStore, job_id: str) -> None:
+    """Schedule a background watch job coroutine and guarantee exceptions are persisted to SQLite."""
+
+    async def _runner() -> None:
+        try:
+            await coro
+        except Exception as exc:
+            logger.exception("Background watch job %s failed", job_id)
+            now = store.get_job(job_id)
+            logs = list(now.logs) if now else []
+            logs.append(f"Failed ({type(exc).__name__}): {exc}")
+            store.update_job(
+                job_id,
+                status="failed",
+                phase="Failed",
+                current_item=None,
+                logs=logs,
+                error_message=f"{type(exc).__name__}: {exc}",
+                finished_at=time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+            )
+
+    task = asyncio.create_task(_runner())
+    _BACKGROUND_JOB_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_JOB_TASKS.discard)
+
+
+@app.get("/v1/jobs", response_model=list[WatchJobRecord])
+async def list_jobs(
+    settings: Annotated[Settings, Depends(get_settings)],
+    watch_id: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> list[WatchJobRecord]:
+    """List persistent background watch jobs from SQLite."""
+    return _get_watch_store(settings).list_jobs(watch_id=watch_id, limit=limit)
+
+
+@app.get("/v1/jobs/{job_id}", response_model=WatchJobRecord)
+async def get_job_status(
+    job_id: str,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> WatchJobRecord:
+    """Poll status, progress logs, and final result of an async background job."""
+    job = _get_watch_store(settings).get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+    return job
+
+
 @app.get("/v1/watches/{watch_id}/progress", response_model=WatchProgressState)
 async def watch_progress(
     watch_id: str,
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> WatchProgressState:
-    if not _get_watch_store(settings).get_watch(watch_id):
+    store = _get_watch_store(settings)
+    if not store.get_watch(watch_id):
         raise HTTPException(status_code=404, detail=f"Watch '{watch_id}' not found")
-    return get_watch_progress(watch_id)
+    return get_watch_progress(watch_id, store=store)
 
 
 @app.post("/v1/watches/{watch_id}/cancel", response_model=WatchProgressState)
@@ -600,33 +667,71 @@ async def cancel_watch_run(
     watch_id: str,
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> WatchProgressState:
-    if not _get_watch_store(settings).get_watch(watch_id):
+    store = _get_watch_store(settings)
+    if not store.get_watch(watch_id):
         raise HTTPException(status_code=404, detail=f"Watch '{watch_id}' not found")
-    return request_watch_cancel(watch_id)
+    return request_watch_cancel(watch_id, store=store)
 
 
-@app.post("/v1/watches/{watch_id}/run", response_model=WatchRunResult)
+@app.post(
+    "/v1/watches/{watch_id}/run",
+    status_code=202,
+    response_model=WatchJobAccepted | WatchRunResult,
+)
 async def trigger_watch_run(
     watch_id: str,
     settings: Annotated[Settings, Depends(get_settings)],
     resume_only: Annotated[bool, Query()] = False,
     target_relevant_count: Annotated[int | None, Query(ge=1, le=200)] = None,
-) -> WatchRunResult:
+    wait: Annotated[bool, Query(description="Set true to wait synchronously and return WatchRunResult (200).")] = False,
+):
     store = _get_watch_store(settings)
-    if not store.get_watch(watch_id):
+    watch = store.get_watch(watch_id)
+    if not watch:
         raise HTTPException(status_code=404, detail=f"Watch '{watch_id}' not found")
+    op_label = "Resume Screening" if resume_only else "Discover & Screen"
+    job = store.create_job(watch_id, op_label)
+
+    if not wait:
+        _spawn_background_job(
+            run_watch_cycle(
+                watch_id,
+                store,
+                settings,
+                resume_only=resume_only,
+                target_relevant_count=target_relevant_count,
+                job_id=job.id,
+            ),
+            store,
+            job.id,
+        )
+        accepted = WatchJobAccepted(
+            job_id=job.id,
+            watch_id=watch_id,
+            operation=op_label,
+            status="queued",
+            poll_url=f"/v1/jobs/{job.id}",
+        )
+        return JSONResponse(status_code=202, content=accepted.model_dump())
+
     try:
-        return await run_watch_cycle(
+        res = await run_watch_cycle(
             watch_id,
             store,
             settings,
             resume_only=resume_only,
             target_relevant_count=target_relevant_count,
+            job_id=job.id,
         )
+        return JSONResponse(status_code=200, content=res.model_dump())
     except Exception as exc:
-        prog = get_watch_progress(watch_id)
-        prog.running = False
-        prog.phase = "Failed"
+        store.update_job(
+            job.id,
+            status="failed",
+            phase="Failed",
+            error_message=f"{type(exc).__name__}: {exc}",
+            finished_at=time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+        )
         logger.exception("Watch run failed for %s", watch_id)
         raise HTTPException(
             status_code=502,
@@ -634,30 +739,67 @@ async def trigger_watch_run(
         ) from exc
 
 
-@app.post("/v1/watches/{watch_id}/extract", response_model=WatchRunResult)
+@app.post(
+    "/v1/watches/{watch_id}/extract",
+    status_code=202,
+    response_model=WatchJobAccepted | WatchRunResult,
+)
 async def trigger_watch_extract(
     watch_id: str,
     settings: Annotated[Settings, Depends(get_settings)],
     latest_only: Annotated[bool, Query()] = False,
     include_abstract_only: Annotated[bool, Query()] = False,
     fallback_to_ctgov: Annotated[bool, Query()] = True,
-) -> WatchRunResult:
+    wait: Annotated[bool, Query(description="Set true to wait synchronously and return WatchRunResult (200).")] = False,
+):
     store = _get_watch_store(settings)
     if not store.get_watch(watch_id):
         raise HTTPException(status_code=404, detail=f"Watch '{watch_id}' not found")
+    op_label = "Backfill Paywalled via CT.gov" if include_abstract_only else "Extract Queued Trials"
+    job = store.create_job(watch_id, op_label)
+
+    if not wait:
+        _spawn_background_job(
+            extract_queued_watch_studies(
+                watch_id,
+                store,
+                settings,
+                latest_only=latest_only,
+                include_abstract_only=include_abstract_only,
+                fallback_to_ctgov=fallback_to_ctgov,
+                job_id=job.id,
+            ),
+            store,
+            job.id,
+        )
+        accepted = WatchJobAccepted(
+            job_id=job.id,
+            watch_id=watch_id,
+            operation=op_label,
+            status="queued",
+            poll_url=f"/v1/jobs/{job.id}",
+        )
+        return JSONResponse(status_code=202, content=accepted.model_dump())
+
     try:
-        return await extract_queued_watch_studies(
+        res = await extract_queued_watch_studies(
             watch_id,
             store,
             settings,
             latest_only=latest_only,
             include_abstract_only=include_abstract_only,
             fallback_to_ctgov=fallback_to_ctgov,
+            job_id=job.id,
         )
+        return JSONResponse(status_code=200, content=res.model_dump())
     except Exception as exc:
-        prog = get_watch_progress(watch_id)
-        prog.running = False
-        prog.phase = "Failed"
+        store.update_job(
+            job.id,
+            status="failed",
+            phase="Failed",
+            error_message=f"{type(exc).__name__}: {exc}",
+            finished_at=time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+        )
         logger.exception("Watch queued extraction failed for %s", watch_id)
         raise HTTPException(
             status_code=502,

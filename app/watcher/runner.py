@@ -43,15 +43,33 @@ _WATCH_PROGRESS: dict[str, WatchProgressState] = {}
 _WATCH_CANCEL_REQUESTED: set[str] = set()
 
 
-def get_watch_progress(watch_id: str) -> WatchProgressState:
+def get_watch_progress(watch_id: str, store: StudyWatchStore | None = None) -> WatchProgressState:
+    """Return latest progress snapshot for a watch (preferring persistent SQLite job state over memory)."""
+    if store is not None:
+        job = store.get_latest_job_for_watch(watch_id)
+        if job is not None:
+            return WatchProgressState(
+                watch_id=watch_id,
+                running=job.status in {"queued", "running"},
+                operation=job.operation,
+                phase=job.phase,
+                current_step=job.current_step,
+                total_steps=job.total_steps,
+                current_item=job.current_item,
+                started_at=job.started_at,
+                updated_at=job.updated_at,
+                logs=list(job.logs),
+            )
     return _WATCH_PROGRESS.get(watch_id, WatchProgressState(watch_id=watch_id))
 
 
-def request_watch_cancel(watch_id: str) -> WatchProgressState:
+def request_watch_cancel(watch_id: str, store: StudyWatchStore | None = None) -> WatchProgressState:
     """Signal a running watch job to stop gracefully after its current LLM call completes."""
     _WATCH_CANCEL_REQUESTED.add(watch_id)
-    prog = get_watch_progress(watch_id)
-    if prog.running:
+    if store is not None:
+        store.request_job_cancel(watch_id)
+    prog = get_watch_progress(watch_id, store=store)
+    if prog.running and store is None:
         now = _utc_now()
         prog.phase = "Stopping after current item…"
         prog.updated_at = now
@@ -59,14 +77,38 @@ def request_watch_cancel(watch_id: str) -> WatchProgressState:
     return prog
 
 
-def is_watch_cancelled(watch_id: str) -> bool:
-    return watch_id in _WATCH_CANCEL_REQUESTED
+def is_watch_cancelled(watch_id: str, store: StudyWatchStore | None = None) -> bool:
+    if watch_id in _WATCH_CANCEL_REQUESTED:
+        return True
+    if store is not None and store.has_cancel_requested(watch_id):
+        _WATCH_CANCEL_REQUESTED.add(watch_id)
+        return True
+    return False
 
 
 class _WatchProgressTracker:
-    def __init__(self, watch_id: str, operation: str) -> None:
+    def __init__(
+        self,
+        watch_id: str,
+        operation: str,
+        *,
+        store: StudyWatchStore | None = None,
+        job_id: str | None = None,
+    ) -> None:
         _WATCH_CANCEL_REQUESTED.discard(watch_id)
         now = _utc_now()
+        self.store = store
+        self.job_id = job_id
+        if store is not None:
+            if not self.job_id:
+                created = store.create_job(watch_id, operation)
+                self.job_id = created.id
+            store.update_job(
+                self.job_id,
+                status="running",
+                phase="Starting",
+                logs=[f"[{now[11:19]}] Started: {operation}"],
+            )
         self.state = WatchProgressState(
             watch_id=watch_id,
             running=True,
@@ -101,16 +143,58 @@ class _WatchProgressTracker:
             self.state.logs.append(f"[{now[11:19]}] {log}")
             if len(self.state.logs) > 50:
                 self.state.logs = self.state.logs[-50:]
+        if self.store is not None and self.job_id:
+            self.store.update_job(
+                self.job_id,
+                status="running",
+                phase=self.state.phase,
+                current_step=self.state.current_step,
+                total_steps=self.state.total_steps,
+                current_item=self.state.current_item,
+                logs=self.state.logs,
+            )
 
-    def finish(self, summary: str) -> None:
+    def finish(self, summary: str, result: WatchRunResult | None = None, cancelled: bool = False) -> None:
         now = _utc_now()
         self.state.running = False
-        self.state.phase = "Completed"
+        self.state.phase = "Stopped" if cancelled else "Completed"
         self.state.current_item = None
         self.state.updated_at = now
         self.state.logs.append(f"[{now[11:19]}] {summary}")
         if len(self.state.logs) > 50:
             self.state.logs = self.state.logs[-50:]
+        if self.store is not None and self.job_id:
+            self.store.update_job(
+                self.job_id,
+                status="cancelled" if cancelled else "completed",
+                phase=self.state.phase,
+                current_step=self.state.current_step,
+                total_steps=self.state.total_steps,
+                current_item=None,
+                logs=self.state.logs,
+                result=result,
+                finished_at=now,
+            )
+
+    def fail(self, error_message: str) -> None:
+        now = _utc_now()
+        self.state.running = False
+        self.state.phase = "Failed"
+        self.state.current_item = None
+        self.state.updated_at = now
+        self.state.logs.append(f"[{now[11:19]}] Failed: {error_message}")
+        if len(self.state.logs) > 50:
+            self.state.logs = self.state.logs[-50:]
+        if self.store is not None and self.job_id:
+            self.store.update_job(
+                self.job_id,
+                status="failed",
+                phase="Failed",
+                current_item=None,
+                logs=self.state.logs,
+                error_message=error_message,
+                finished_at=now,
+            )
 
 
 
@@ -1134,6 +1218,7 @@ async def run_watch_cycle(
     resume_only: bool = False,
     target_relevant_count: int | None = None,
     max_pages: int = 8,
+    job_id: str | None = None,
 ) -> WatchRunResult:
     """Execute one or more paginated poll-and-screen cycles until `target_relevant_count` is reached (or resume paused screening)."""
     watch = store.get_watch(watch_id)
@@ -1150,7 +1235,7 @@ async def run_watch_cycle(
         if resume_only
         else (f"Discover & Screen (Target: {effective_target})" if effective_target else "Discover & Screen")
     )
-    tracker = _WatchProgressTracker(watch.id, op_label)
+    tracker = _WatchProgressTracker(watch.id, op_label, store=store, job_id=job_id)
 
     def _count_relevant() -> int:
         return sum(
@@ -1174,8 +1259,7 @@ async def run_watch_cycle(
 
     if effective_target and not resume_only and not resumed_candidates and _count_relevant() >= effective_target:
         cur_rel = _count_relevant()
-        tracker.finish(f"Already at {cur_rel}/{effective_target} relevant trials — raise Target to search deeper.")
-        return WatchRunResult(
+        early_res = WatchRunResult(
             watch_id=watch.id,
             watch_name=watch.name,
             checked_at=checked_at,
@@ -1192,6 +1276,11 @@ async def run_watch_cycle(
             source_errors=[],
             new_items=[],
         )
+        tracker.finish(
+            f"Already at {cur_rel}/{effective_target} relevant trials — raise Target to search deeper.",
+            result=early_res,
+        )
+        return early_res
 
     max_rounds = 1 if (resume_only or not effective_target) else max(1, min(max_pages, 10))
     page_states: dict[str, dict[str, Any]] | None = (
@@ -1251,12 +1340,7 @@ async def run_watch_cycle(
         else ""
     )
     target_note = f" ({_count_relevant()}/{effective_target} target relevant)" if effective_target else ""
-    tracker.finish(
-        f"Done{target_note}: {totals['extracted']} extracted, {totals['queued_extract']} queued, "
-        f"{totals['queued_abstract']} paywalled, {totals['screened_out']} blocked, {totals['failed']} failed{pending_note}."
-    )
-
-    return WatchRunResult(
+    run_result = WatchRunResult(
         watch_id=watch.id,
         watch_name=watch.name,
         checked_at=checked_at,
@@ -1273,6 +1357,13 @@ async def run_watch_cycle(
         source_errors=all_source_errors,
         new_items=all_new_items,
     )
+    tracker.finish(
+        f"Done{target_note}: {totals['extracted']} extracted, {totals['queued_extract']} queued, "
+        f"{totals['queued_abstract']} paywalled, {totals['screened_out']} blocked, {totals['failed']} failed{pending_note}.",
+        result=run_result,
+        cancelled=is_watch_cancelled(watch.id, store=store),
+    )
+    return run_result
 
 
 async def extract_queued_watch_studies(
@@ -1282,6 +1373,7 @@ async def extract_queued_watch_studies(
     latest_only: bool = False,
     include_abstract_only: bool = False,
     fallback_to_ctgov: bool = True,
+    job_id: str | None = None,
 ) -> WatchRunResult:
     """Download OA PDFs (if missing) and run full extraction on queued (and optionally paywalled) studies in a watch."""
     watch = store.get_watch(watch_id)
@@ -1290,7 +1382,7 @@ async def extract_queued_watch_studies(
 
     checked_at = _utc_now()
     op_label = "Backfill Paywalled via CT.gov" if include_abstract_only else "Extract Queued Trials"
-    tracker = _WatchProgressTracker(watch.id, op_label)
+    tracker = _WatchProgressTracker(watch.id, op_label, store=store, job_id=job_id)
     queued = store.list_discovered(watch.id, status="queued_for_extraction")
     if include_abstract_only:
         queued.extend(store.list_discovered(watch.id, status="queued_abstract_only"))
@@ -1531,11 +1623,7 @@ async def extract_queued_watch_studies(
             latest_only=(watch.readout_policy == "latest_only"),
         )
 
-    tracker.finish(
-        f"Extraction finished: {extracted_count} extracted, {queued_abstract_count} paywalled, {failed_count} failed."
-    )
-
-    return WatchRunResult(
+    extract_res = WatchRunResult(
         watch_id=watch.id,
         watch_name=watch.name,
         checked_at=checked_at,
@@ -1549,6 +1637,12 @@ async def extract_queued_watch_studies(
         source_errors=source_errors,
         new_items=processed,
     )
+    tracker.finish(
+        f"Extraction finished: {extracted_count} extracted, {queued_abstract_count} paywalled, {failed_count} failed.",
+        result=extract_res,
+        cancelled=is_watch_cancelled(watch.id, store=store),
+    )
+    return extract_res
 
 
 async def extract_uploaded_pdf_for_watch(

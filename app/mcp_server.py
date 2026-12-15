@@ -432,7 +432,7 @@ async def _execute_tool_remote(name: str, args: dict[str, Any], api_url: str) ->
             r.raise_for_status()
             return r.json()
         if name == "run_watch":
-            r = await client.post(f"{base}/v1/watches/{args['watch_id']}/run")
+            r = await client.post(f"{base}/v1/watches/{args['watch_id']}/run", params={"wait": "true"})
             r.raise_for_status()
             return r.json()
         if name == "list_watch_studies":
@@ -452,6 +452,7 @@ async def _execute_tool_remote(name: str, args: dict[str, Any], api_url: str) ->
                 "latest_only": str(bool(args.get("latest_only", False))).lower(),
                 "include_abstract_only": str(bool(args.get("include_abstract_only", False))).lower(),
                 "fallback_to_ctgov": str(bool(args.get("fallback_to_ctgov", True))).lower(),
+                "wait": "true",
             }
             r = await client.post(f"{base}/v1/watches/{args['watch_id']}/extract", params=params)
             r.raise_for_status()

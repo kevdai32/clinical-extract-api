@@ -313,7 +313,7 @@ def test_watch_crud_run_dedup_and_export(monkeypatch, tmp_path):
         client.patch(f"/v1/watches/{wid}", json={"enabled": True})
 
         # 3. Run cycle #1 -> discovers 3 items: 1 OA extracted, 1 paywalled queued, 1 local PDF extracted
-        run1 = client.post(f"/v1/watches/{wid}/run")
+        run1 = client.post(f"/v1/watches/{wid}/run?wait=true")
         assert run1.status_code == 200
         r1 = run1.json()
         assert r1["new_discovered"] == 3
@@ -335,7 +335,7 @@ def test_watch_crud_run_dedup_and_export(monkeypatch, tmp_path):
         assert (out_dir / "watch_studies.xlsx").exists()
 
         # 4. Run cycle #2 -> dedup prevents re-extracting already-seen studies
-        run2 = client.post(f"/v1/watches/{wid}/run")
+        run2 = client.post(f"/v1/watches/{wid}/run?wait=true")
         assert run2.status_code == 200
         assert run2.json()["new_discovered"] == 0
 
@@ -871,7 +871,7 @@ def test_watcher_screens_false_positives_and_ranks_trial_readouts(monkeypatch, t
                 "readout_policy": "all",
             },
         ).json()
-        r_all = client.post(f"/v1/watches/{w_all['id']}/run").json()
+        r_all = client.post(f"/v1/watches/{w_all['id']}/run?wait=true").json()
         assert r_all["screened_out_count"] == 4
         assert r_all["extracted_count"] == 4
         # Zero PDF download attempts for the 4 false positives
@@ -922,7 +922,7 @@ def test_watcher_screens_false_positives_and_ranks_trial_readouts(monkeypatch, t
                 "readout_policy": "latest_only",
             },
         ).json()
-        r_latest = client.post(f"/v1/watches/{w_latest['id']}/run").json()
+        r_latest = client.post(f"/v1/watches/{w_latest['id']}/run?wait=true").json()
         assert r_latest["screened_out_count"] == 4
         assert r_latest["superseded_count"] == 3
         assert r_latest["extracted_count"] == 1
@@ -1111,7 +1111,7 @@ def test_stage0_tfidf_prefilter_and_sequential_multi_llm_judges(monkeypatch, tmp
                 "screening_consensus": "majority",
             },
         ).json()
-        res = client.post(f"/v1/watches/{w['id']}/run").json()
+        res = client.post(f"/v1/watches/{w['id']}/run?wait=true").json()
 
         # PMC_CEA rejected at Stage-0 rule, PMC_KN026 rejected at Stage-0 semantic router,
         # 99000002 (HER2-negative) rejected 2/2 by judges, CLEOPATRA accepted 2/2, PYRO-1L accepted 2/3
@@ -1276,13 +1276,13 @@ def test_ctgov_condition_normalization_preprint_dedup_and_queued_extract(monkeyp
         ).json()
 
         # Run digest -> collapses preprint PPR845410 + published 38967884 into 1 queued PMID record
-        r_digest = client.post(f"/v1/watches/{w['id']}/run").json()
+        r_digest = client.post(f"/v1/watches/{w['id']}/run?wait=true").json()
         assert r_digest["new_discovered"] == 1
         assert r_digest["queued_for_extraction_count"] == 1
         assert r_digest["new_items"][0]["external_id"] == "38967884"
 
         # Now run POST /v1/watches/{id}/extract -> extracts the queued study cleanly
-        r_ext = client.post(f"/v1/watches/{w['id']}/extract").json()
+        r_ext = client.post(f"/v1/watches/{w['id']}/extract?wait=true").json()
         assert r_ext["extracted_count"] == 1
         assert r_ext["new_items"][0]["status"] == "extracted"
         assert r_ext["new_items"][0]["trial_name"] == "E1105"
@@ -1429,11 +1429,11 @@ def test_ctgov_fallback_for_paywalled_cleopatra_upload_pdf_and_web_ui(monkeypatc
         wid = w["id"]
 
         # Step 1: discover (both queued)
-        r_run = client.post(f"/v1/watches/{wid}/run").json()
+        r_run = client.post(f"/v1/watches/{wid}/run?wait=true").json()
         assert r_run["queued_for_extraction_count"] == 2
 
         # Step 2: extract with CT.gov fallback -> CLEOPATRA extracts from CT.gov, DESTINY-Breast09 stays paywalled
-        r_ext = client.post(f"/v1/watches/{wid}/extract", params={"fallback_to_ctgov": "true"}).json()
+        r_ext = client.post(f"/v1/watches/{wid}/extract", params={"fallback_to_ctgov": "true", "wait": "true"}).json()
         assert r_ext["extracted_count"] == 1
         assert r_ext["queued_abstract_only_count"] == 1
         cleo = next(it for it in r_ext["new_items"] if it["external_id"] == "25693012")
@@ -1885,7 +1885,7 @@ def test_checkpoint_switch_judge_model_and_resume_screening(monkeypatch, tmp_pat
 
         # Run 1: gemma4 + qwen3.6:27b run, CLEOPATRA reaches 2/2 consensus immediately,
         # HER2-ADC-01 ties 1-1 and gemini-4-hydrogen hits 429 -> stays pending_screening with 2 saved votes!
-        r1 = client.post(f"/v1/watches/{w['id']}/run").json()
+        r1 = client.post(f"/v1/watches/{w['id']}/run?wait=true").json()
         assert r1["queued_for_extraction_count"] == 1
         assert r1["pending_screening_count"] == 1
 
@@ -1902,7 +1902,7 @@ def test_checkpoint_switch_judge_model_and_resume_screening(monkeypatch, tmp_pat
         ).json()
         assert patched["screening_models"] == ["gemma4:31b", "qwen3.6:27b", "qwen3.6:35b-a3b"]
 
-        r2 = client.post(f"/v1/watches/{w['id']}/run?resume_only=true").json()
+        r2 = client.post(f"/v1/watches/{w['id']}/run?resume_only=true&wait=true").json()
         assert r2["pending_screening_count"] == 0
         assert r2["queued_for_extraction_count"] == 1
         # CRITICAL: gemma4:31b and qwen3.6:27b were NOT re-run; ONLY the replacement Judge 3 ran on 22222222!
@@ -2240,9 +2240,106 @@ def test_paginated_deep_search_until_target_relevant_count(monkeypatch, tmp_path
         ).json()
         assert w["target_relevant_count"] == 3
 
-        res = client.post(f"/v1/watches/{w['id']}/run").json()
+        res = client.post(f"/v1/watches/{w['id']}/run?wait=true").json()
         assert pages_fetched == ["*", "page2_cursor"]
         assert res["queued_for_extraction_count"] == 3
         assert res["screened_out_count"] == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_async_202_background_job_and_sqlite_progress_persistence(monkeypatch, tmp_path):
+    """Default POST /run returns 202 Accepted with job_id, runs in background, and persists progress in SQLite across restarts."""
+    import time as _time
+
+    from app.watcher import StudyWatchStore
+    from app.watcher.runner import _WATCH_PROGRESS
+
+    test_settings = Settings(
+        plan_cache_dir=str(tmp_path / "plans"),
+        watcher_db_path=str(tmp_path / "watcher.db"),
+        enable_semantic_router=False,
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+
+    async def mock_epmc(query, max_results=10, open_access_only=False, start_date=None, end_date=None, lookback_days=None, clinical_trials_only=True):
+        return [
+            _CandidateStudy(
+                dedup_key="pmid:70000001",
+                source="europe_pmc",
+                external_id="70000001",
+                title="CLEOPATRA Phase 3 first-line HER2-positive metastatic breast cancer",
+                nct_id="NCT00567190",
+                abstract="Phase 3 randomized trial in first-line HER2-positive metastatic breast cancer.",
+            )
+        ]
+
+    async def mock_screen(cand, target_indication, settings, model_name=None, keep_alive=None, search_instructions=None):
+        return StudyScreeningDecision(
+            is_relevant=True,
+            study_category="clinical_trial_readout",
+            trial_name="CLEOPATRA",
+            nct_id="NCT00567190",
+            readout_type="primary_analysis",
+        )
+
+    async def mock_download(cand, dest_dir):
+        return None, None
+
+    monkeypatch.setattr("app.watcher.fetch_europe_pmc_candidates", mock_epmc)
+    monkeypatch.setattr("app.watcher.screen_candidate_study", mock_screen)
+    monkeypatch.setattr("app.watcher.download_oa_pdf", mock_download)
+
+    try:
+        w = client.post(
+            "/v1/watches",
+            json={
+                "name": "Async 202 Watch",
+                "indication": "first-line HER2-positive metastatic breast cancer",
+                "query": '"HER2-positive" AND "breast cancer"',
+                "sources": ["europe_pmc"],
+                "auto_extract": False,
+                "screen_relevance": True,
+            },
+        ).json()
+
+        # 1. Default POST /run returns 202 Accepted immediately with job_id & poll_url
+        accepted = client.post(f"/v1/watches/{w['id']}/run")
+        assert accepted.status_code == 202
+        body = accepted.json()
+        assert body["job_id"]
+        assert body["poll_url"] == f"/v1/jobs/{body['job_id']}"
+
+        # 2. Poll GET /v1/jobs/{job_id} until background worker completes
+        job_data = None
+        for _ in range(40):
+            job_resp = client.get(body["poll_url"])
+            assert job_resp.status_code == 200
+            job_data = job_resp.json()
+            if job_data["status"] in {"completed", "failed", "cancelled"}:
+                break
+            _time.sleep(0.05)
+
+        assert job_data is not None
+        assert job_data["status"] == "completed"
+        assert job_data["result"]["queued_for_extraction_count"] == 1
+        assert len(job_data["logs"]) >= 2
+
+        # 3. Simulate server restart by clearing in-memory progress cache; SQLite still serves /progress & /v1/jobs
+        _WATCH_PROGRESS.clear()
+        prog_resp = client.get(f"/v1/watches/{w['id']}/progress")
+        assert prog_resp.status_code == 200
+        prog = prog_resp.json()
+        assert prog["running"] is False
+        assert prog["phase"] == "Completed"
+        assert len(prog["logs"]) >= 2
+
+        # 4. Verify startup recovery marks orphaned running jobs cleanly
+        store = StudyWatchStore(test_settings.watcher_db_path)
+        orphan = store.create_job(w["id"], "Orphaned Sweep")
+        store.update_job(orphan.id, status="running", phase="Judge 1/2")
+        recovered = store.recover_interrupted_jobs()
+        assert recovered == 1
+        assert store.get_job(orphan.id).status == "cancelled"
     finally:
         app.dependency_overrides.clear()

@@ -152,7 +152,7 @@ def _run_once(client: httpx.Client, api_url: str, watch_ids: list[str] | None) -
 
     for wid in targets:
         t0 = time.perf_counter()
-        resp = client.post(_api(api_url, f"/v1/watches/{wid}/run"))
+        resp = client.post(_api(api_url, f"/v1/watches/{wid}/run"), params={"wait": "true"})
         resp.raise_for_status()
         res = resp.json()
         elapsed = round(time.perf_counter() - t0, 1)
@@ -328,6 +328,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
     }
     t0 = time.perf_counter()
     with httpx.Client(timeout=1800.0) as client:
+        params["wait"] = "true"
         resp = client.post(_api(args.api_url, f"/v1/watches/{args.watch_id}/extract"), params=params)
         resp.raise_for_status()
         res = resp.json()

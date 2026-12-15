@@ -990,11 +990,39 @@ function renderStudiesTable(watchId, rows) {
   `;
 }
 
+async function pollJobUntilDone(watchId, jobId) {
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const job = await apiJson(`/v1/jobs/${jobId}`);
+    if (state.activeWatchId === watchId) {
+      state.activeProgress = {
+        watch_id: watchId,
+        running: job.status === "queued" || job.status === "running",
+        operation: job.operation,
+        phase: job.phase,
+        current_step: job.current_step,
+        total_steps: job.total_steps,
+        current_item: job.current_item,
+        started_at: job.started_at,
+        updated_at: job.updated_at,
+        logs: job.logs || [],
+      };
+      updateProgressPanelInPlace(state.activeProgress);
+    }
+    if (job.status === "completed" || job.status === "cancelled") {
+      return job;
+    }
+    if (job.status === "failed") {
+      throw new Error(job.error_message || "Background watch job failed");
+    }
+  }
+}
+
 async function runWatchAction(watchId, mode) {
   const labels = {
-    run: "Discovering studies & running judge panel (this can take 1–3 min for multi-judge panels)…",
+    run: "Discovering studies & running judge panel in background worker…",
     resume: "Resuming paused screening from saved judge checkpoints…",
-    extract: "Extracting queued & previously failed trials (typically ~1 min per full-text trial)…",
+    extract: "Extracting queued & previously failed trials in background worker…",
     fallback: "Checking ClinicalTrials.gov resultsSection for paywalled trials with NCT IDs…",
   };
   showBanner(`<span class="spinner"></span> ${labels[mode]}`, "info", true);
@@ -1009,7 +1037,20 @@ async function runWatchAction(watchId, mode) {
     } else if (mode === "fallback") {
       url = `/v1/watches/${watchId}/extract?include_abstract_only=true&fallback_to_ctgov=true&latest_only=true`;
     }
-    const res = await apiJson(url, { method: "POST" });
+    const accepted = await apiJson(url, { method: "POST" });
+    let res = accepted;
+    if (accepted.job_id) {
+      const finishedJob = await pollJobUntilDone(watchId, accepted.job_id);
+      res = finishedJob.result || {
+        extracted_count: 0,
+        queued_for_extraction_count: 0,
+        queued_abstract_only_count: 0,
+        screened_out_count: 0,
+        failed_count: 0,
+        pending_screening_count: 0,
+        source_errors: [],
+      };
+    }
     const pendingPart = res.pending_screening_count ? `, ${res.pending_screening_count} paused pending screening` : "";
     const summary = `Done: ${res.extracted_count} extracted, ${res.queued_for_extraction_count} queued, ${res.queued_abstract_only_count} paywalled, ${res.screened_out_count || 0} false positives blocked, ${res.failed_count} failed${pendingPart}.`;
     const warnTxt = res.source_errors && res.source_errors.length ? ` Warnings: ${res.source_errors.join("; ")}` : "";

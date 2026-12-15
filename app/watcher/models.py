@@ -11,6 +11,7 @@ from app.schemas import ExtractionPlan, HarmonizedStudy, ReadoutType
 WatchSource = Literal["pubmed", "europe_pmc", "clinicaltrials", "local_folder"]
 ReadoutPolicy = Literal["all", "latest_only", "primary_only"]
 ScreeningConsensus = Literal["majority", "unanimous", "any"]
+JobStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 DiscoveredStatus = Literal[
     "extracted",
     "queued_abstract_only",
@@ -327,6 +328,36 @@ class WatchRunResult(BaseModel):
     failed_count: int
     source_errors: list[str] = Field(default_factory=list)
     new_items: list[DiscoveredStudyRecord] = Field(default_factory=list)
+
+
+class WatchJobRecord(BaseModel):
+    """Persistent SQLite record for an async watch discovery/screening/extraction job."""
+
+    id: str
+    watch_id: str
+    operation: str
+    status: JobStatus = "queued"
+    phase: str = ""
+    current_step: int = 0
+    total_steps: int = 0
+    current_item: str | None = None
+    logs: list[str] = Field(default_factory=list)
+    result: WatchRunResult | None = None
+    error_message: str | None = None
+    cancel_requested: bool = False
+    started_at: str
+    updated_at: str
+    finished_at: str | None = None
+
+
+class WatchJobAccepted(BaseModel):
+    """Immediate HTTP 202 response returned when a watch job is enqueued in the background."""
+
+    job_id: str
+    watch_id: str
+    operation: str
+    status: JobStatus = "queued"
+    poll_url: str
 
 
 class _CandidateStudy(BaseModel):
