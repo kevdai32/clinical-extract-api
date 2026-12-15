@@ -28,5 +28,8 @@ jobs:
       - name: Run unit tests
         run: uv run pytest -v
 
+      - name: Run offline eval suite (Stage-0 + cached benchmark gate)
+        run: uv run python -m evals.run_evals --mode offline
+
       - name: Verify Docker image builds
         run: docker build . -t clinical-extract-api:ci
