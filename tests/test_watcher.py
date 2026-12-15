@@ -2026,6 +2026,80 @@ def test_stage0_biomarker_stage_and_supportive_care_guards_plus_manual_dismiss(t
     assert surv_1l == []
     assert len(rej_1l) == 1 and "stage guard" in (rej_1l[0].rejection_reason or "")
 
+    # Verify indication-agnostic biomarker guards work across NSCLC (EGFR), CRC (MSI-H/dMMR), and novel markers (FGFR2)
+    egfr_cands = [
+        _CandidateStudy(
+            dedup_key="pmid:60000001",
+            source="pubmed",
+            external_id="60000001",
+            title="Pembrolizumab plus chemotherapy in EGFR wild-type metastatic non-small cell lung cancer",
+            abstract="Phase 3 trial in EGFR wild-type metastatic NSCLC.",
+        ),
+        _CandidateStudy(
+            dedup_key="pmid:60000002",
+            source="pubmed",
+            external_id="60000002",
+            title="Osimertinib in resectable early-stage EGFR-mutant NSCLC: neoadjuvant Phase 3 trial",
+            abstract="Neoadjuvant trial in resectable EGFR-mutant NSCLC.",
+        ),
+        _CandidateStudy(
+            dedup_key="pmid:60000003",
+            source="pubmed",
+            external_id="60000003",
+            title="Osimertinib plus chemotherapy in first-line EGFR-mutated metastatic NSCLC (FLAURA2)",
+            abstract="Phase 3 randomized trial in first-line EGFR-mutant metastatic NSCLC.",
+        ),
+    ]
+    surv_egfr, rej_egfr = score_and_prefilter_candidates(
+        egfr_cands,
+        target_indication="first-line EGFR-mutant metastatic NSCLC",
+        clinical_trials_only=True,
+    )
+    assert [s.external_id for s in surv_egfr] == ["60000003"]
+    assert len(rej_egfr) == 2
+
+    msi_cands = [
+        _CandidateStudy(
+            dedup_key="pmid:60000004",
+            source="pubmed",
+            external_id="60000004",
+            title="Nivolumab plus ipilimumab in MSS/pMMR metastatic colorectal cancer",
+            abstract="Phase 2 study in microsatellite stable metastatic colorectal cancer.",
+        ),
+        _CandidateStudy(
+            dedup_key="pmid:60000005",
+            source="pubmed",
+            external_id="60000005",
+            title="Pembrolizumab in MSI-H/dMMR metastatic colorectal cancer (KEYNOTE-177)",
+            abstract="Phase 3 trial in MSI-H/dMMR metastatic colorectal cancer.",
+        ),
+    ]
+    surv_msi, rej_msi = score_and_prefilter_candidates(
+        msi_cands,
+        target_indication="first-line MSI-H/dMMR metastatic colorectal cancer",
+        clinical_trials_only=True,
+    )
+    assert [s.external_id for s in surv_msi] == ["60000005"]
+    assert len(rej_msi) == 1 and "MSI" in (rej_msi[0].rejection_reason or "")
+
+    # Novel unlisted marker (FGFR2) works automatically
+    fgfr_cands = [
+        _CandidateStudy(
+            dedup_key="pmid:60000006",
+            source="pubmed",
+            external_id="60000006",
+            title="Pemigatinib in FGFR2-negative advanced cholangiocarcinoma",
+            abstract="Phase 2 study in FGFR2-negative cholangiocarcinoma.",
+        ),
+    ]
+    surv_fgfr, rej_fgfr = score_and_prefilter_candidates(
+        fgfr_cands,
+        target_indication="FGFR2-positive advanced cholangiocarcinoma",
+        clinical_trials_only=True,
+    )
+    assert surv_fgfr == []
+    assert len(rej_fgfr) == 1 and "FGFR2" in (rej_fgfr[0].rejection_reason or "")
+
     # 2. Verify PATCH /v1/watches/{id}/studies/{study_id} lets user manually dismiss & restore a study
     test_settings = Settings(
         plan_cache_dir=str(tmp_path / "plans"),

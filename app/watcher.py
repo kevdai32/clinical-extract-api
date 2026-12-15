@@ -255,44 +255,140 @@ _STAGE0_HUMAN_TRIAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Biomarker & disease-stage polarity patterns for deterministic Stage-0 eligibility guardrails
-_HER2_POS_RE = re.compile(
-    r"(?:\b(?:her2|her-2|her2/neu|erbb2)[\s-]*(?:positive|pos|\+)(?!\w)|\bhuman\s+epidermal\s+growth\s+factor\s+receptor\s*2[\s-]*positive\b)",
+# Indication-agnostic biomarker polarity & disease-stage patterns for Stage-0 eligibility guardrails
+_BIOMARKER_ALIASES: dict[str, str] = {
+    "her2": "her2",
+    "her-2": "her2",
+    "her2/neu": "her2",
+    "erbb2": "her2",
+    "human epidermal growth factor receptor 2": "her2",
+    "hr": "hr",
+    "hormone receptor": "hr",
+    "er": "hr",
+    "estrogen receptor": "hr",
+    "egfr": "egfr",
+    "alk": "alk",
+    "ros1": "ros1",
+    "kras": "kras",
+    "braf": "braf",
+    "brca": "brca",
+    "brca1": "brca",
+    "brca2": "brca",
+    "brca1/2": "brca",
+    "pd-l1": "pdl1",
+    "pdl1": "pdl1",
+    "pik3ca": "pik3ca",
+    "ntrk": "ntrk",
+    "flt3": "flt3",
+    "idh1": "idh1",
+    "idh2": "idh2",
+    "cldn18.2": "cldn18.2",
+    "cd20": "cd20",
+    "bcma": "bcma",
+}
+_GENERIC_BIOMARKER_STOPWORDS = frozenset(
+    {
+        "node",
+        "nodes",
+        "lymph",
+        "margin",
+        "margins",
+        "stage",
+        "line",
+        "arm",
+        "phase",
+        "grade",
+        "high",
+        "low",
+        "non",
+        "post",
+        "pre",
+        "anti",
+        "multi",
+        "double",
+        "single",
+        "open",
+        "placebo",
+        "first",
+        "second",
+        "third",
+        "triple",
+        "treatment",
+        "therapy",
+    }
+)
+_GENERIC_BIOMARKER_POLARITY_RE = re.compile(
+    r"\b(?P<marker>human\s+epidermal\s+growth\s+factor\s+receptor\s*2|hormone\s+receptor|estrogen\s+receptor|"
+    r"[a-z][a-z0-9./-]{1,14})[\s-]*"
+    r"(?P<pol>positive|negative|pos|neg|mutant|mutated|mutation|altered|amplified|fusion[\s-]*positive|"
+    r"wild[\s-]*type|wt|low|zero|\+|-(?!\w))(?!\w)",
     re.IGNORECASE,
 )
-_HER2_NEG_RE = re.compile(
-    r"(?:\b(?:her2|her-2|her2/neu|erbb2)[\s-]*(?:negative|neg|low|zero)(?!\w)|\b(?:her2|her-2)-(?!\w)|\bhuman\s+epidermal\s+growth\s+factor\s+receptor\s*2[\s-]*(?:negative|low)\b|\btriple[\s-]*negative\b|\btnbc\b)",
-    re.IGNORECASE,
-)
+_TNBC_RE = re.compile(r"\b(triple[\s-]*negative|tnbc)\b", re.IGNORECASE)
+_MSI_HIGH_RE = re.compile(r"\b(msi[\s-]*h|msi[\s-]*high|dmmr|mismatch\s+repair[\s-]*deficient)\b", re.IGNORECASE)
+_MSI_LOW_RE = re.compile(r"\b(mss|pmmr|microsatellite\s+stable|mismatch\s+repair[\s-]*proficient)\b", re.IGNORECASE)
 _METASTATIC_RE = re.compile(
-    r"\b(metastatic|stage\s*(?:iv|4)|unresectable|locally\s+advanced|advanced\s+(?:or\s+metastatic\s+)?(?:breast|solid|cancer|disease|tumor|tumour)|mbc|first[\s-]*line|front[\s-]*line|1l)\b",
+    r"\b(metastatic|stage\s*(?:iv|4)|unresectable|locally\s+advanced|advanced\s+(?:or\s+metastatic\s+)?(?:breast|lung|nsclc|colorectal|solid|cancer|disease|tumor|tumour)|mbc|first[\s-]*line|front[\s-]*line|1l)\b",
     re.IGNORECASE,
 )
 _EARLY_STAGE_RE = re.compile(
-    r"(?:\bearly[\s-]*(?:stage\s+)?(?:breast\s+)?cancer\b|\bearly[\s-]*stage\b|\bneoadjuvant\b|(?<!after\s)(?<!post-)(?<!post\s)(?<!prior\s)\badjuvant\b|\bpreoperative\b|\boperable\b|\blocali[sz]ed\b)",
+    r"(?:\bearly[\s-]*(?:stage\s+)?(?:breast|lung|nsclc|colon|colorectal)?\s*cancer\b|\bearly[\s-]*stage\b|\bneoadjuvant\b|(?<!after\s)(?<!post-)(?<!post\s)(?<!prior\s)\badjuvant\b|\bpreoperative\b|\boperable\b|\bresectable\b|\blocali[sz]ed\b)",
     re.IGNORECASE,
 )
 
 
+def extract_biomarker_polarities(text: str) -> dict[str, set[str]]:
+    """Extract canonical biomarker polarities ('pos' / 'neg') from any oncology indication or trial title."""
+    polarities: dict[str, set[str]] = {}
+    if not text:
+        return polarities
+
+    if _TNBC_RE.search(text):
+        polarities.setdefault("her2", set()).add("neg")
+        polarities.setdefault("hr", set()).add("neg")
+    if _MSI_HIGH_RE.search(text):
+        polarities.setdefault("msi", set()).add("pos")
+    if _MSI_LOW_RE.search(text):
+        polarities.setdefault("msi", set()).add("neg")
+
+    for match in _GENERIC_BIOMARKER_POLARITY_RE.finditer(text):
+        raw_marker = re.sub(r"\s+", " ", match.group("marker").strip().lower()).rstrip("-")
+        if raw_marker in _GENERIC_BIOMARKER_STOPWORDS or len(raw_marker) < 2:
+            continue
+        canonical = _BIOMARKER_ALIASES.get(raw_marker)
+        if canonical is None:
+            # Allow any novel molecular marker token (e.g. fgfr2, trop2, nectin-4, met) containing a digit or >=3 letters
+            if not (any(ch.isdigit() for ch in raw_marker) or (raw_marker.isalpha() and len(raw_marker) >= 3)):
+                continue
+            canonical = raw_marker.replace("-", "")
+        pol_raw = re.sub(r"\s+", " ", match.group("pol").strip().lower())
+        if pol_raw in {"positive", "pos", "+", "mutant", "mutated", "mutation", "altered", "amplified"} or pol_raw.startswith("fusion"):
+            polarities.setdefault(canonical, set()).add("pos")
+        elif pol_raw in {"negative", "neg", "-", "low", "zero", "wt"} or pol_raw.startswith("wild"):
+            polarities.setdefault(canonical, set()).add("neg")
+    return polarities
+
+
 def _check_indication_contradictions(title: str, target_indication: str) -> tuple[StudyCategory, str] | None:
-    """Catch unambiguous biomarker polarity or early-vs-metastatic setting contradictions in the title."""
+    """Catch unambiguous biomarker polarity or early-vs-metastatic setting contradictions for any indication."""
     if not title or not target_indication:
         return None
-    t_pos = bool(_HER2_POS_RE.search(target_indication))
-    t_neg = bool(_HER2_NEG_RE.search(target_indication))
-    c_pos = bool(_HER2_POS_RE.search(title))
-    c_neg = bool(_HER2_NEG_RE.search(title))
 
-    if t_pos and not t_neg and c_neg and not c_pos:
-        return (
-            "wrong_indication_or_biomarker",
-            "[Stage-0 biomarker guard] Title specifies HER2-negative/HER2-low/TNBC, contradicting HER2-positive target",
-        )
-    if t_neg and not t_pos and c_pos and not c_neg:
-        return (
-            "wrong_indication_or_biomarker",
-            "[Stage-0 biomarker guard] Title specifies HER2-positive, contradicting HER2-negative/TNBC target",
-        )
+    target_pols = extract_biomarker_polarities(target_indication)
+    title_pols = extract_biomarker_polarities(title)
+    for marker, t_set in target_pols.items():
+        c_set = title_pols.get(marker)
+        if not c_set or len(t_set) != 1 or len(c_set) != 1:
+            continue
+        t_val = next(iter(t_set))
+        c_val = next(iter(c_set))
+        if t_val != c_val:
+            want_lbl = "positive/mutant" if t_val == "pos" else "negative/wild-type"
+            got_lbl = "positive/mutant" if c_val == "pos" else "negative/wild-type"
+            return (
+                "wrong_indication_or_biomarker",
+                f"[Stage-0 biomarker guard] Title specifies {marker.upper()} {got_lbl}, contradicting {marker.upper()} {want_lbl} target",
+            )
 
     t_met = bool(_METASTATIC_RE.search(target_indication))
     t_early = bool(_EARLY_STAGE_RE.search(target_indication))
