@@ -1,5 +1,6 @@
 import json
 import logging
+import secrets
 import time
 import uuid
 from pathlib import Path
@@ -65,6 +66,31 @@ app = FastAPI(title="Clinical Extraction API", version="0.2.0")
 _STATIC_DIR = Path(__file__).parent / "static"
 if _STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
+
+
+@app.middleware("http")
+async def _enforce_optional_api_auth(request, call_next):
+    """Enforce Bearer / X-API-Key auth on /v1/* and /mcp when API_AUTH_TOKEN is configured."""
+    path = request.url.path
+    if path.startswith("/v1/") or path == "/mcp":
+        settings_provider = app.dependency_overrides.get(get_settings, get_settings)
+        expected = (settings_provider().api_auth_token or "").strip()
+        if expected:
+            auth_header = (request.headers.get("authorization") or "").strip()
+            api_key_header = (request.headers.get("x-api-key") or "").strip()
+            supplied = ""
+            if auth_header.lower().startswith("bearer "):
+                supplied = auth_header[7:].strip()
+            elif api_key_header:
+                supplied = api_key_header
+            if not supplied or not secrets.compare_digest(supplied, expected):
+                return Response(
+                    content=json.dumps({"detail": "Unauthorized: missing or invalid API bearer token"}),
+                    status_code=401,
+                    media_type="application/json",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+    return await call_next(request)
 
 
 @app.middleware("http")

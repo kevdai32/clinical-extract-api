@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     plan_cache_dir: str = "/tmp/clinical_extract_cache/plans"
     watcher_db_path: str = "/tmp/clinical_extract_cache/watcher.db"
     llm_config_path: str = "/tmp/clinical_extract_cache/llm_config.json"
+    api_auth_token: str | None = None
+    allowed_pdf_dirs: str | None = None
 
 
 def parse_model_spec(model_spec: str | None, settings: Settings) -> tuple[LLMProvider, str]:

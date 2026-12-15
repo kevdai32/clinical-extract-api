@@ -178,6 +178,40 @@ MCP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def resolve_safe_pdf_path(raw_path: str, settings: Settings) -> Path:
+    """Resolve and confine an MCP `extract_pdf_file` path to allowed directories and `.pdf` files only."""
+    if not raw_path or not str(raw_path).strip():
+        raise ValueError("pdf_path is required")
+    candidate = Path(raw_path).expanduser()
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"PDF file not found: {candidate}") from exc
+
+    if not resolved.is_file():
+        raise ValueError(f"PDF file not found: {candidate}")
+    if resolved.suffix.lower() != ".pdf":
+        raise PermissionError(f"Refused non-PDF file path: {resolved.name} (only .pdf files are allowed)")
+
+    allowed_roots: list[Path] = []
+    if settings.allowed_pdf_dirs and settings.allowed_pdf_dirs.strip():
+        for entry in settings.allowed_pdf_dirs.split(","):
+            cleaned = entry.strip()
+            if cleaned:
+                allowed_roots.append(Path(cleaned).expanduser().resolve())
+    else:
+        allowed_roots.append(Path(settings.watcher_db_path).expanduser().resolve().parent)
+        allowed_roots.append(Path.cwd().resolve())
+
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        roots_txt = ", ".join(str(r) for r in allowed_roots)
+        raise PermissionError(
+            f"Access denied: '{resolved}' is outside ALLOWED_PDF_DIRS ({roots_txt}). "
+            "Set ALLOWED_PDF_DIRS in .env to grant access to additional PDF directories."
+        )
+    return resolved
+
+
 async def _execute_tool_direct(name: str, args: dict[str, Any], settings: Settings) -> Any:
     store = StudyWatchStore(settings.watcher_db_path)
 
@@ -342,9 +376,7 @@ async def _execute_tool_direct(name: str, args: dict[str, Any], settings: Settin
         return out
 
     if name == "extract_pdf_file":
-        pdf_file = Path(args["pdf_path"]).expanduser()
-        if not pdf_file.exists() or not pdf_file.is_file():
-            raise ValueError(f"PDF file not found: {pdf_file}")
+        pdf_file = resolve_safe_pdf_path(args["pdf_path"], settings)
         pdf_bytes = pdf_file.read_bytes()
         markdown = await parse_pdf_cached(pdf_bytes, pdf_file.name, settings)
         include_ae = bool(args.get("include_ae", True))
@@ -382,7 +414,11 @@ async def _execute_tool_direct(name: str, args: dict[str, Any], settings: Settin
 async def _execute_tool_remote(name: str, args: dict[str, Any], api_url: str) -> Any:
     """Proxy an MCP tool call to a running Clinical Extract API server (e.g., Docker on localhost:8000)."""
     base = api_url.rstrip("/")
-    async with httpx.AsyncClient(timeout=900.0) as client:
+    headers: dict[str, str] = {}
+    token = (os.environ.get("API_AUTH_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    async with httpx.AsyncClient(timeout=900.0, headers=headers) as client:
         if name == "list_models":
             r = await client.get(f"{base}/v1/models")
             r.raise_for_status()
@@ -432,9 +468,7 @@ async def _execute_tool_remote(name: str, args: dict[str, Any], api_url: str) ->
                 out["adverse_events"] = aes
             return out
         if name == "extract_pdf_file":
-            pdf_file = Path(args["pdf_path"]).expanduser()
-            if not pdf_file.exists():
-                raise ValueError(f"PDF file not found: {pdf_file}")
+            pdf_file = resolve_safe_pdf_path(args["pdf_path"], get_settings())
             form: dict[str, str] = {
                 "include_ae": str(bool(args.get("include_ae", True))).lower(),
                 "auto_plan": str(bool(args.get("auto_plan", True)) and not args.get("question")).lower(),
