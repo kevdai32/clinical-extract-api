@@ -788,3 +788,139 @@ def test_hitl_feedback_retrieves_target_chunk_and_survives_approve_or_restart(mo
         assert missing.status_code == 404
     finally:
         app.dependency_overrides.clear()
+
+
+def test_table1_bm25_retrieval_overall_vs_subgroup_matching_and_age_gte_65():
+    """Verify PERUSE-style Table 1 retrieval, overall vs subgroup arm matching, and pct_age_gte_65."""
+    from app.graph import _build_cohorts_from_state
+    from app.ocr import chunk_markdown, select_chunk_indices
+    from app.planner import DEFAULT_BASELINE_QUERY
+
+    # 1. Orphan "## ORIGINAL ARTICLE" merges into abstract, OCR artifacts normalize, and Table 1 beats huge Discussion/Disclosure
+    md = (
+        "## ORIGINAL ARTICLE\n\n"
+        "## Final results from the PERUSE study\n\n"
+        "Of 1436 treated patients, 918 (64%) had HR-positive disease.\n\n"
+        "## Safety\n\n"
+        "Table 1. Baseline characteristics overall and by taxane, HR and prior trastuzumab subgroup\n\n"
+        "| Characteristic | All patients (n [ 1436) | Docetaxel (n ¼ 775) | HR Positive (n ¼ 918) | Prior trastuzumab Yes (n ¼ 400) |\n"
+        "|---|---|---|---|---|\n"
+        "| Age, years Median (range) | 54 (23-87) | 53 (23-82) | 54 (26-83) | 53 (27-82) |\n"
+        "| >65, n (%) | 269 (19) | 120 (15) | 174 (19) | 59 (15) |\n"
+        "| ECOG PS 0 or 1 | 1371 (95) | 754 (97) | 873 (95) | 382 (96) |\n"
+        "| Female | 1429 (100) | 772 (100) | 911 (99) | 397 (99) |\n"
+        "| Visceral disease | 992 (69) | 547 (71) | 614 (67) | 262 (66) |\n\n"
+        "## DISCUSSION\n\n"
+        + ("In this study management of stage and age-related percentage outcomes for trastuzumab and pertuzumab " * 120)
+        + "\n\n## DISCLOSURE\n\n"
+        + ("Author received honoraria from Roche, AstraZeneca, Novartis, Pfizer, Lilly for breast cancer stage and age trials. " * 100)
+    )
+    chunks = chunk_markdown(md, max_chars=4500)
+    # Orphan "## ORIGINAL ARTICLE" was merged with abstract into chunk 0
+    assert "1436 treated patients" in chunks[0]
+    # Elsevier OCR artifacts normalized
+    table_chunks = [i for i, c in enumerate(chunks) if "Table 1. Baseline characteristics" in c]
+    assert len(table_chunks) == 1
+    t1_idx = table_chunks[0]
+    assert "All patients (n = 1436)" in chunks[t1_idx]
+    assert "Docetaxel (n = 775)" in chunks[t1_idx]
+
+    selected = select_chunk_indices(chunks, DEFAULT_BASELINE_QUERY, max_chunks=2)
+    assert t1_idx in selected
+
+    # 2. Overall ITT must match "All patients" (n=1436), NEVER "Prior trastuzumab Yes" (n=400),
+    # and Table 1 subgroups must attach to their matching subgroup cohorts without polarity mix-ups.
+    baseline_raw = {
+        "drug_name": "Pertuzumab + Trastuzumab + Taxane",
+        "indication": "1L HER2+ mBC",
+        "phase": "phase IIIb",
+        "arms": [
+            {
+                "arm_name": "All patients",
+                "population": "overall / ITT",
+                "covariates": {
+                    "n_enrolled": 1436,
+                    "median_age_years": 54.0,
+                    "age_iqr_low": 23.0,
+                    "age_iqr_high": 87.0,
+                    "pct_age_gte_65": 19.0,
+                    "pct_female": 100.0,
+                    "pct_ecog_0_1": 95.0,
+                    "pct_ecog_2_plus": 4.0,
+                },
+                "custom_covariates": {
+                    "pct_hr_positive": {"value": 64.0, "unit": "%"},
+                    "pct_visceral_mets": {"value": 69.0, "unit": "%"},
+                },
+            },
+            {
+                "arm_name": "Docetaxel",
+                "population": "Taxane: Docetaxel",
+                "covariates": {"n_enrolled": 775, "median_age_years": 53.0, "pct_age_gte_65": 15.0},
+                "custom_covariates": {},
+            },
+            {
+                "arm_name": "HR Positive",
+                "population": "HR Positive",
+                "covariates": {"n_enrolled": 918, "median_age_years": 54.0, "pct_age_gte_65": 19.0},
+                "custom_covariates": {},
+            },
+            {
+                "arm_name": "HR Negative",
+                "population": "HR Negative",
+                "covariates": {"n_enrolled": 512, "median_age_years": 55.0, "pct_age_gte_65": 19.0},
+                "custom_covariates": {},
+            },
+            {
+                "arm_name": "Prior trastuzumab Yes",
+                "population": "Prior trastuzumab",
+                "covariates": {"n_enrolled": 400, "median_age_years": 53.0, "pct_age_gte_65": 15.0},
+                "custom_covariates": {},
+            },
+            {
+                "arm_name": "Prior trastuzumab No",
+                "population": "No prior trastuzumab",
+                "covariates": {"n_enrolled": 1036, "median_age_years": 55.0, "pct_age_gte_65": 20.0},
+                "custom_covariates": {},
+            },
+        ],
+    }
+    endpoints_raw = {
+        "cohorts": [
+            {"arm_name": "Pertuzumab + Trastuzumab + Taxane", "population": "overall / ITT", "n_patients": 1436, "is_subgroup": False, "endpoints": {}},
+            {"arm_name": "Pertuzumab + Trastuzumab + Docetaxel", "population": "Docetaxel Subgroup", "n_patients": 775, "is_subgroup": True, "endpoints": {}},
+            {"arm_name": "Pertuzumab + Trastuzumab + Taxane (HR Positive)", "population": "HR Positive", "n_patients": 918, "is_subgroup": True, "endpoints": {}},
+            {"arm_name": "Pertuzumab + Trastuzumab + Taxane (HR Negative)", "population": "HR Negative", "n_patients": 512, "is_subgroup": True, "endpoints": {}},
+            {"arm_name": "Pertuzumab + Trastuzumab + Taxane (Prior Trastuzumab)", "population": "Prior Trastuzumab", "n_patients": 400, "is_subgroup": True, "endpoints": {}},
+            {"arm_name": "Pertuzumab + Trastuzumab + Taxane (No Prior Trastuzumab)", "population": "No Prior Trastuzumab", "n_patients": 1036, "is_subgroup": True, "endpoints": {}},
+            {"arm_name": "Pertuzumab + Trastuzumab + Taxane (Visceral Disease)", "population": "Visceral Disease", "n_patients": 992, "is_subgroup": True, "endpoints": {}},
+        ]
+    }
+    cohorts = _build_cohorts_from_state(None, baseline_raw, endpoints_raw, None)
+    by_pop = {c.population: c for c in cohorts}
+
+    assert by_pop["overall / ITT"].covariates.n_enrolled == 1436
+    assert by_pop["overall / ITT"].covariates.median_age_years == 54.0
+    assert by_pop["overall / ITT"].covariates.pct_age_gte_65 == 19.0
+    assert by_pop["overall / ITT"].custom_covariates["pct_hr_positive"].value == 64.0
+
+    assert by_pop["Docetaxel Subgroup"].covariates.n_enrolled == 775
+    assert by_pop["Docetaxel Subgroup"].covariates.pct_age_gte_65 == 15.0
+
+    assert by_pop["HR Positive"].covariates.n_enrolled == 918
+    assert by_pop["HR Negative"].covariates.n_enrolled == 512
+    assert by_pop["HR Negative"].covariates.median_age_years == 55.0
+
+    assert by_pop["Prior Trastuzumab"].covariates.n_enrolled == 400
+    assert by_pop["Prior Trastuzumab"].covariates.pct_age_gte_65 == 15.0
+    assert by_pop["No Prior Trastuzumab"].covariates.n_enrolled == 1036
+    assert by_pop["No Prior Trastuzumab"].covariates.pct_age_gte_65 == 20.0
+
+    # Visceral Disease is not a Table 1 column -> retains n_enrolled=992 without falsely copying All patients
+    assert by_pop["Visceral Disease"].covariates.n_enrolled == 992
+    assert by_pop["Visceral Disease"].covariates.median_age_years is None
+
+    # 3. Verify pct_age_gte_65 exports cleanly in flatten_study
+    study = HarmonizedStudy(drug_name="PERUSE", cohorts=cohorts)
+    rows, _ = flatten_study("peruse.pdf", study)
+    assert rows[0]["pct_age_gte_65"] == 19.0

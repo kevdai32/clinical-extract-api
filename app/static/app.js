@@ -1239,24 +1239,58 @@ function renderStudyTablesHtml(study, warnings = []) {
     </div>
   `;
 
-  // Baseline covariates table
+  // Baseline covariates table (primary arms + any subgroup that has extracted Table 1 covariates)
+  const hasBaselineDetails = (c) => {
+    const cv = c.covariates || {};
+    if (
+      cv.median_age_years != null ||
+      cv.pct_age_gte_65 != null ||
+      cv.pct_female != null ||
+      cv.pct_male != null ||
+      cv.pct_ecog_0 != null ||
+      cv.pct_ecog_1 != null ||
+      cv.pct_ecog_0_1 != null ||
+      cv.pct_ecog_2_plus != null ||
+      cv.pct_white != null ||
+      cv.pct_asian != null
+    ) {
+      return true;
+    }
+    return Object.values(c.custom_covariates || {}).some((item) => item && item.value != null);
+  };
+
   const baseRows = cohorts
-    .filter((c) => !c.is_subgroup)
+    .filter((c) => !c.is_subgroup || hasBaselineDetails(c))
     .map((c) => {
       const cv = c.covariates || {};
-      const ecog = cv.pct_ecog_0 !== null && cv.pct_ecog_0 !== undefined
-        ? `0: ${cv.pct_ecog_0}% / 1: ${fmtVal(cv.pct_ecog_1, "%")}`
-        : cv.pct_ecog_0_1 !== null && cv.pct_ecog_0_1 !== undefined
-        ? `0–1: ${cv.pct_ecog_0_1}%`
-        : "—";
+      const ageBase = fmtVal(cv.median_age_years, " yr");
+      const ageDisplay =
+        cv.median_age_years != null && cv.age_iqr_low != null && cv.age_iqr_high != null
+          ? `${ageBase} (${cv.age_iqr_low}–${cv.age_iqr_high})`
+          : ageBase;
+      const ecogParts = [];
+      if (cv.pct_ecog_0 != null || cv.pct_ecog_1 != null) {
+        ecogParts.push(`0: ${fmtVal(cv.pct_ecog_0, "%")} / 1: ${fmtVal(cv.pct_ecog_1, "%")}`);
+      } else if (cv.pct_ecog_0_1 != null) {
+        ecogParts.push(`0–1: ${cv.pct_ecog_0_1}%`);
+      }
+      if (cv.pct_ecog_2_plus != null) {
+        ecogParts.push(`≥2: ${cv.pct_ecog_2_plus}%`);
+      }
+      const ecog = ecogParts.length ? ecogParts.join(" / ") : "—";
       const customCells = customCovKeys
-        .map((k) => `<td class="num">${esc(fmtVal((c.custom_covariates || {})[k]?.value))}</td>`)
+        .map((k) => {
+          const item = (c.custom_covariates || {})[k];
+          const suffix = item && item.unit === "%" ? "%" : "";
+          return `<td class="num">${esc(fmtVal(item?.value, suffix))}</td>`;
+        })
         .join("");
       return `
         <tr>
-          <td><strong>${esc(c.arm_name)}</strong></td>
+          <td><strong>${esc(c.arm_name)}</strong>${c.is_subgroup ? ` <span class="pill">Subgroup</span>` : ""}</td>
           <td class="num">${esc(fmtVal(cv.n_enrolled))}</td>
-          <td class="num">${esc(fmtVal(cv.median_age_years, " yr"))}</td>
+          <td class="num">${esc(ageDisplay)}</td>
+          <td class="num">${esc(fmtVal(cv.pct_age_gte_65, "%"))}</td>
           <td class="num">${esc(fmtVal(cv.pct_female, "%"))}</td>
           <td class="num">${esc(ecog)}</td>
           ${customCells}
@@ -1271,11 +1305,11 @@ function renderStudyTablesHtml(study, warnings = []) {
       <table>
         <thead>
           <tr>
-            <th>Arm</th><th>N</th><th>Median Age</th><th>Female</th><th>ECOG</th>
+            <th>Arm</th><th>N</th><th>Median Age</th><th>Age ≥65</th><th>Female</th><th>ECOG</th>
             ${customCovKeys.map((k) => `<th>${esc(k)}</th>`).join("")}
           </tr>
         </thead>
-        <tbody>${baseRows || `<tr><td colspan="5" class="empty-state">No baseline rows extracted.</td></tr>`}</tbody>
+        <tbody>${baseRows || `<tr><td colspan="6" class="empty-state">No baseline rows extracted.</td></tr>`}</tbody>
       </table>
     </div>
   `;

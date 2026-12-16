@@ -82,11 +82,40 @@ _ARM_STOPWORDS = {
     "itt",
     "safety",
     "population",
+    "total",
+    "treated",
+    "full",
+    "analysis",
+    "set",
+    "subgroup",
+    "subgroups",
     "n",
     "all",
     "the",
     "of",
 }
+
+_SUBGROUP_QUALIFIER_WORDS = frozenset(
+    {
+        "prior",
+        "pretreated",
+        "naive",
+        "positive",
+        "negative",
+        "visceral",
+        "nonvisceral",
+        "yes",
+        "no",
+        "age",
+        "elderly",
+        "ecog",
+    }
+)
+
+_OVERALL_POP_RE = re.compile(
+    r"\b(?:overall|itt|intent[\s-]*to[\s-]*treat|all\s+patients?|all\s+treated|total|full\s+analysis|safety\s+population)\b",
+    re.IGNORECASE,
+)
 
 
 class ExtractionState(TypedDict, total=False):
@@ -268,16 +297,36 @@ def _token_similarity(a: set[str], b: set[str]) -> float:
     return hits / denom if denom else 0.0
 
 
+def _is_generic_overall_candidate(arm_name: str, population: str) -> bool:
+    """True for Table 1 'All patients' / 'Overall' columns with no distinguishing drug/subgroup tokens."""
+    combined_tok = _arm_tokens(arm_name) | _arm_tokens(population)
+    return not combined_tok and bool(_OVERALL_POP_RE.search(f"{arm_name} {population}"))
+
+
+def _polarity_conflict(tok_a: set[str], tok_b: set[str]) -> bool:
+    """Return True when two arm/subgroup labels have opposite clinical polarity (e.g., positive vs negative, yes vs no)."""
+    if ("positive" in tok_a and "negative" in tok_b) or ("negative" in tok_a and "positive" in tok_b):
+        return True
+    if ("yes" in tok_a and "no" in tok_b) or ("no" in tok_a and "yes" in tok_b):
+        return True
+    # "No prior trastuzumab" vs "Prior trastuzumab" (or "Non-visceral" vs "Visceral")
+    if ("prior" in tok_a and "prior" in tok_b) and (("no" in tok_a) != ("no" in tok_b)):
+        return True
+    return ("visceral" in tok_a and "visceral" in tok_b) and (("non" in tok_a) != ("non" in tok_b))
+
+
 def _match_arm_index(
     target_arm: str,
     target_pop: str,
     candidates: list[tuple[str, str]],
     fallback_pos: int | None = None,
+    *,
+    target_is_subgroup: bool = False,
 ) -> int | None:
     """Fuzzy-match a cohort (arm_name, population) against candidate arm records."""
     if not candidates:
         return None
-    if len(candidates) == 1:
+    if len(candidates) == 1 and not target_is_subgroup:
         return 0
 
     t_arm_low = target_arm.strip().lower()
@@ -288,15 +337,18 @@ def _match_arm_index(
         if c_arm.strip().lower() == t_arm_low and c_pop.strip().lower() == t_pop_low:
             return idx
 
-    # 2. Exact arm name match
+    # 2. Exact arm name match (only when non-subgroup or population also compatible)
     exact_arm_matches = [idx for idx, (c_arm, _) in enumerate(candidates) if c_arm.strip().lower() == t_arm_low]
-    if len(exact_arm_matches) == 1:
+    if len(exact_arm_matches) == 1 and not target_is_subgroup:
         return exact_arm_matches[0]
 
-    # 3. Token similarity combining arm_name + population (handles multi-cohort RCTs like dMMR/pMMR)
+    # 3. Token similarity combining arm_name + population (with overall/ITT & polarity protection)
     t_arm_tok = _arm_tokens(target_arm)
     t_pop_tok = _arm_tokens(target_pop)
     t_all_tok = t_arm_tok | t_pop_tok
+    target_wants_overall = (not target_is_subgroup) and (
+        bool(_OVERALL_POP_RE.search(target_pop)) or not t_pop_tok
+    )
 
     best_idx: int | None = None
     best_score = 0.0
@@ -304,19 +356,57 @@ def _match_arm_index(
         c_arm_tok = _arm_tokens(c_arm)
         c_pop_tok = _arm_tokens(c_pop)
         c_all_tok = c_arm_tok | c_pop_tok
-        score = (
-            1.0 * _token_similarity(t_arm_tok, c_arm_tok)
-            + 0.6 * _token_similarity(t_pop_tok, c_pop_tok)
-            + 0.4 * _token_similarity(t_all_tok, c_all_tok)
-        )
+        c_is_generic_overall = _is_generic_overall_candidate(c_arm, c_pop)
+
+        if target_is_subgroup:
+            # Never match a subgroup to an overall/ITT baseline column (whether named "All patients" or drug arm)
+            c_is_overall_pop = bool(_OVERALL_POP_RE.search(c_pop)) and not c_pop_tok
+            if c_is_generic_overall or c_is_overall_pop or not c_all_tok:
+                continue
+            if _polarity_conflict(t_all_tok, c_all_tok):
+                continue
+            # Match when candidate's distinguishing subgroup tokens are contained in target
+            # (e.g., Table 1 column "Docetaxel" / "HR Positive" / "Prior trastuzumab Yes"
+            # vs cohort "Pertuzumab + Trastuzumab + Docetaxel" / "HR Positive").
+            c_dist = c_all_tok - {"yes"}
+            t_dist = t_all_tok - {"yes"}
+            if not c_dist or not t_dist:
+                continue
+            overlap_c = len(c_dist & t_dist) / len(c_dist)
+            sim_pop = _token_similarity(t_pop_tok, c_pop_tok) if (t_pop_tok and c_pop_tok) else 0.0
+            sim_arm_pop = _token_similarity(t_pop_tok, c_arm_tok) if (t_pop_tok and c_arm_tok) else 0.0
+            score = max(overlap_c, sim_pop, sim_arm_pop)
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+            continue
+
+        if _polarity_conflict(t_all_tok, c_all_tok):
+            continue
+
+        if target_wants_overall and c_is_generic_overall:
+            # Generic "All patients (overall / ITT)" column in a single-arm trial table
+            score = 1.2
+        else:
+            score = (
+                1.0 * _token_similarity(t_arm_tok, c_arm_tok)
+                + 0.6 * _token_similarity(t_pop_tok, c_pop_tok)
+                + 0.4 * _token_similarity(t_all_tok, c_all_tok)
+            )
+            # Penalize subgroup-qualified candidates (e.g., "Prior trastuzumab Yes") when matching an overall arm
+            extra_sub_quals = (c_all_tok & _SUBGROUP_QUALIFIER_WORDS) - t_all_tok
+            if target_wants_overall and extra_sub_quals:
+                score *= 0.25
+
         if score > best_score:
             best_score = score
             best_idx = idx
 
-    if best_idx is not None and best_score >= 0.35:
+    min_threshold = 0.75 if target_is_subgroup else 0.35
+    if best_idx is not None and best_score >= min_threshold:
         return best_idx
 
-    if fallback_pos is not None and 0 <= fallback_pos < len(candidates):
+    if (not target_is_subgroup) and fallback_pos is not None and 0 <= fallback_pos < len(candidates):
         return fallback_pos
     return None
 
@@ -567,7 +657,7 @@ def _normalize_baseline_arms(baseline_raw: dict[str, Any]) -> list[tuple[Baselin
     return [(parsed, custom)]
 
 
-_N_IN_LABEL_RE = re.compile(r"\bn\s*=\s*(\d[\d,]*)\b", re.IGNORECASE)
+_N_IN_LABEL_RE = re.compile(r"\bn\s*[=¼\[]\s*(\d[\d,]*)\b", re.IGNORECASE)
 
 
 def _extract_n_from_label(text: str | None) -> int | None:
@@ -635,10 +725,27 @@ def _build_cohorts_from_state(
         primary_idx = 0
         used_ae_indices: set[int] = set()
         for cohort, exp_n in zip(cohorts, explicit_ns):
-            if cohort.is_subgroup or "historical" in cohort.arm_name.lower():
+            if "historical" in cohort.arm_name.lower():
                 inferred_n = _infer_cohort_n(cohort, explicit_n=exp_n)
                 if inferred_n is not None and cohort.covariates.n_enrolled is None:
                     cohort.covariates.n_enrolled = inferred_n
+                continue
+            if cohort.is_subgroup:
+                sub_b_idx = _match_arm_index(
+                    cohort.arm_name,
+                    cohort.population,
+                    b_candidates,
+                    fallback_pos=None,
+                    target_is_subgroup=True,
+                )
+                if sub_b_idx is not None:
+                    matched_b, matched_custom = baseline_arms[sub_b_idx]
+                    cohort.covariates = matched_b.covariates.model_copy()
+                    cohort.custom_covariates = dict(matched_custom)
+                if cohort.covariates.n_enrolled is None:
+                    inferred_n = _infer_cohort_n(cohort, explicit_n=exp_n)
+                    if inferred_n is not None:
+                        cohort.covariates.n_enrolled = inferred_n
                 continue
             b_idx = _match_arm_index(cohort.arm_name, cohort.population, b_candidates, fallback_pos=primary_idx)
             if b_idx is not None:

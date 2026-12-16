@@ -306,6 +306,10 @@ class BaselineCovariates(BaseModel):
     median_age_years: float | None = None
     age_iqr_low: float | None = None
     age_iqr_high: float | None = None
+    pct_age_gte_65: float | None = Field(
+        default=None,
+        description="Percentage of patients aged >=65 or >65 years (0-100 float; if only <65 or <=65 is reported, 100 - pct_under_65).",
+    )
     pct_male: float | None = None
     pct_female: float | None = None
     pct_white: float | None = None

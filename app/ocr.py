@@ -1,7 +1,9 @@
 import hashlib
 import io
 import logging
+import math
 import re
+from collections import Counter
 from pathlib import Path
 
 import httpx
@@ -77,14 +79,26 @@ async def parse_pdf_cached(pdf_bytes: bytes, filename: str, settings: Settings) 
     return markdown
 
 
+_OCR_EQ_RE = re.compile(r"(\bn\s*)[¼\[](?=\s*\d)", re.IGNORECASE)
+_BOILERPLATE_HEADING_RE = re.compile(
+    r"^#{1,3}\s*(?:disclosure|disclosures|acknowledgements?|acknowledgments?|references|"
+    r"funding|data\s+sharing|conflict\s+of\s+interest|appendix\s*:\s*collaborators)\b",
+    re.IGNORECASE,
+)
+
+
 def _compact_markdown(markdown: str) -> str:
-    """Collapse Marker's wide table padding so full tables fit cleanly in one chunk."""
-    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in markdown.splitlines()]
+    """Collapse Marker's wide table padding and normalize common OCR math/equals artifacts."""
+    lines: list[str] = []
+    for line in markdown.splitlines():
+        compact = re.sub(r"[ \t]{2,}", " ", line).strip()
+        compact = _OCR_EQ_RE.sub(r"\1=", compact)
+        lines.append(compact)
     return "\n".join(lines)
 
 
 def chunk_markdown(markdown: str, max_chars: int = 4000) -> list[str]:
-    """Split Markdown on ## / ### headers, packing sections up to max_chars."""
+    """Split Markdown on ## / ### headers, packing sections up to max_chars without orphan tiny headers."""
     markdown = _compact_markdown(markdown)
     sections = re.split(r"(?m)(?=^#{2,3}\s)", markdown.strip())
     chunks: list[str] = []
@@ -94,7 +108,8 @@ def chunk_markdown(markdown: str, max_chars: int = 4000) -> list[str]:
         section = section.strip()
         if not section:
             continue
-        if current and len(current) + len(section) + 2 > max_chars:
+        # Never flush a tiny orphan heading (e.g. "## ORIGINAL ARTICLE") as a standalone chunk
+        if current and len(current) >= 250 and len(current) + len(section) + 2 > max_chars:
             chunks.append(current)
             current = section
         else:
@@ -105,23 +120,74 @@ def chunk_markdown(markdown: str, max_chars: int = 4000) -> list[str]:
     return chunks
 
 
+def _tokenize_words(text: str) -> list[str]:
+    return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if len(t) > 1]
+
+
 def select_chunk_indices(chunks: list[str], query: str | None, max_chunks: int) -> list[int]:
-    """Return sorted indices of top chunks matching query keywords, or first max_chunks if no query."""
+    """Return sorted indices of top chunks using length-normalized BM25 + table/boilerplate signals."""
     if not chunks:
         return []
     if not query:
         return list(range(min(len(chunks), max_chunks)))
 
-    terms = [t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) > 2]
-    if not terms:
+    q_terms = list(dict.fromkeys(t for t in _tokenize_words(query) if len(t) > 2))
+    if not q_terms:
         return list(range(min(len(chunks), max_chunks)))
 
-    scored = sorted(
-        enumerate(chunks),
-        key=lambda item: sum(item[1].lower().count(t) for t in terms),
-        reverse=True,
-    )
-    return sorted(idx for idx, _ in scored[:max_chunks])
+    doc_tokens = [Counter(_tokenize_words(ch)) for ch in chunks]
+    doc_lens = [max(1, sum(c.values())) for c in doc_tokens]
+    avg_len = sum(doc_lens) / max(1, len(doc_lens))
+    n_docs = len(chunks)
+    df = {t: sum(1 for c in doc_tokens if c.get(t, 0) > 0) for t in q_terms}
+
+    q_low = query.lower()
+    is_baseline_q = any(k in q_low for k in ("baseline", "characteristics", "demographics", "ecog", "table 1"))
+    is_endpoint_q = any(k in q_low for k in ("progression-free", "pfs", "overall survival", "hazard ratio", "efficacy"))
+    is_ae_q = any(k in q_low for k in ("adverse", "safety", "toxicity", "discontinuation"))
+    wants_boilerplate = any(k in q_low for k in ("disclosure", "funding", "sponsor", "reference", "appendix"))
+
+    scored: list[tuple[float, int]] = []
+    for idx, (chunk, tok_counts, dlen) in enumerate(zip(chunks, doc_tokens, doc_lens, strict=True)):
+        score = 0.0
+        for t in q_terms:
+            tf = tok_counts.get(t, 0)
+            if tf <= 0:
+                continue
+            idf = math.log(1.0 + (n_docs - df[t] + 0.5) / (df[t] + 0.5))
+            denom = tf + 1.5 * (0.25 + 0.75 * (dlen / avg_len))
+            score += idf * ((tf * 2.5) / denom)
+
+        low = chunk.lower()
+        has_table = "|" in chunk and "---" in chunk
+        if is_baseline_q:
+            if has_table and ("table 1" in low or "baseline characteristics" in low or "demographics" in low):
+                score += 8.0
+            elif has_table and sum(1 for cue in ("age", "sex", "female", "ecog", "race", "median") if cue in tok_counts) >= 3:
+                score += 4.0
+        if (
+            is_endpoint_q
+            and has_table
+            and sum(1 for cue in ("pfs", "survival", "hazard", "median", "efficacy", "subgroup") if cue in tok_counts) >= 3
+        ):
+            score += 4.0
+        if (
+            is_ae_q
+            and (has_table or "safety" in low[:200])
+            and sum(
+                1 for cue in ("adverse", "grade", "neutropenia", "diarrhoea", "diarrhea", "discontinuation", "safety") if cue in tok_counts
+            )
+            >= 3
+        ):
+            score += 4.0
+
+        if not wants_boilerplate and _BOILERPLATE_HEADING_RE.match(chunk.lstrip()):
+            score *= 0.15
+
+        scored.append((score, idx))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return sorted(idx for _, idx in scored[:max_chunks])
 
 
 def select_chunks(chunks: list[str], query: str | None, max_chunks: int) -> list[str]:

@@ -164,19 +164,23 @@ You are a clinical trial data extraction engine building an ML/statistical datas
 Extract study metadata and ALL reported baseline demographic and clinical covariates for EVERY treatment arm or distinct study cohort reported in Table 1 / baseline text into the `arms` list.
 
 Rules:
-- Create ONE entry in `arms` for EACH treatment arm or study cohort column in Table 1 (e.g., Experimental Arm and Control/Placebo Arm in a 2-arm RCT; or all 4 columns such as "dMMR Pembrolizumab", "dMMR Placebo", "pMMR Pembrolizumab", "pMMR Placebo" in a multi-cohort RCT). For single-arm studies, return a 1-element `arms` list.
-- Report all percentages as 0-100 floats (e.g., 55 (61%) -> 61.0).
+- Create ONE entry in `arms` for EACH treatment arm or study cohort column in Table 1 (e.g., Experimental Arm and Control/Placebo Arm in a 2-arm RCT; or all 4 columns such as "dMMR Pembrolizumab", "dMMR Placebo", "pMMR Pembrolizumab", "pMMR Placebo" in a multi-cohort RCT). For single-arm studies with an "All patients" / "Overall" column plus subgroup columns (e.g., by taxane, HR status, or prior therapy), ALWAYS include the "All patients" / "Overall" column FIRST with `population: "overall / ITT"`, and also include the subgroup columns with their exact subgroup names in `population`.
+- Report all percentages as 0-100 floats (e.g., 55 (61%) -> 61.0, or `269 (19)` in an `n (%)` row -> 19.0; `<1` -> 0.5).
 - For Age formatted as "median (IQR)" or "median (range)" like "60 (53-67)", extract median_age_years=60.0, age_iqr_low=53.0, age_iqr_high=67.0.
+- Categorical age threshold (`pct_age_gte_65`): ALWAYS extract `pct_age_gte_65` whenever Table 1 or baseline text reports `Age >=65`, `Age >65`, `>=65 years`, or `>65, n (%)` (e.g., `>65, n (%): 269 (19)` -> `pct_age_gte_65: 19.0`). If a paper ONLY reports `<65` or `<=65` (e.g., `<65 years: 81%`) with no other age bins, compute `pct_age_gte_65 = round(100 - pct_under_65, 1)`.
+- For the overall / ITT arm, if a requested covariate (such as HR-positive % or prior trastuzumab %) is reported either in the abstract/text OR as Table 1 subgroup column headers (e.g., `All patients (n=1436)`, `HR Positive (n=918)` -> 63.9%, `Prior trastuzumab Yes (n=400)` -> 27.9%), extract that overall percentage for the overall arm!
 - If Stage III and Stage IV are listed separately, sum their percentages for pct_stage_3_4.
-- Indented rows belong to the header row directly above them (e.g., 0 and 1 under ECOG are pct_ecog_0 and pct_ecog_1).
-- Normalize Lancet/NEJM middle dots (60·0 -> 60.0).
+- Indented rows belong to the header row directly above them (e.g., 0 and 1 under ECOG are pct_ecog_0 and pct_ecog_1; `>65` under Age is `pct_age_gte_65`).
+- Normalize Lancet/NEJM middle dots (60·0 -> 60.0) and OCR artifacts (`n ¼ 775` or `n [ 1436` means `n = 775` / `n = 1436`).
 - Leave a field null ONLY if it is genuinely absent from the text.
-- ECOG rule: If ECOG 0 and ECOG 1 are reported separately, fill pct_ecog_0 and pct_ecog_1 and leave pct_ecog_0_1 null. If the paper ONLY reports a combined "ECOG 0-1" row, fill pct_ecog_0_1 and leave pct_ecog_0 and pct_ecog_1 null. NEVER copy a combined value into both pct_ecog_0 and pct_ecog_1.
+- ECOG rule: If ECOG 0 and ECOG 1 are reported separately, fill pct_ecog_0 and pct_ecog_1 and leave pct_ecog_0_1 null. If the paper ONLY reports a combined "ECOG 0-1" or "0 or 1" row, fill pct_ecog_0_1 and leave pct_ecog_0 and pct_ecog_1 null. NEVER copy a combined value into both pct_ecog_0 and pct_ecog_1.
 
 Example input snippet:
 Title: Phase 3 trial of DrugX plus Chemo vs Placebo plus Chemo in 1L NSCLC
 | Characteristic | DrugX + Chemo (n=200) | Placebo + Chemo (n=100) |
-| Age, years | 63 (55-70) | 62 (54-69) |
+| Age, years | | |
+| Median (range) | 63 (55-70) | 62 (54-69) |
+| >=65, n (%) | 84 (42) | 38 (38) |
 | Sex: Male | 120 (60%) | 58 (58%) |
 | Female | 80 (40%) | 42 (42%) |
 | ECOG performance status | | |
@@ -197,6 +201,7 @@ Example JSON output:
         "median_age_years": 63.0,
         "age_iqr_low": 55.0,
         "age_iqr_high": 70.0,
+        "pct_age_gte_65": 42.0,
         "pct_male": 60.0,
         "pct_female": 40.0,
         "pct_ecog_0": 45.0,
@@ -211,6 +216,7 @@ Example JSON output:
         "median_age_years": 62.0,
         "age_iqr_low": 54.0,
         "age_iqr_high": 69.0,
+        "pct_age_gte_65": 38.0,
         "pct_male": 58.0,
         "pct_female": 42.0,
         "pct_ecog_0": 42.0,

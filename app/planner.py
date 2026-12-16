@@ -55,7 +55,7 @@ for a batch of clinical trial papers based on a researcher's question.
 
 The system ALREADY extracts these CORE fields automatically — DO NOT duplicate them in custom_covariates or custom_endpoints:
 - Core metadata: nct_id, trial_name, study_design, phase, indication, line_of_therapy, dates, sponsor, dosing regimen.
-- Core baseline covariates: n_enrolled, median_age_years, age_iqr_low/high, pct_male, pct_female, pct_white, pct_asian, pct_black, pct_other_or_unknown_race, pct_ecog_0, pct_ecog_1, pct_ecog_0_1, pct_ecog_2_plus, pct_stage_3_4, pct_bulky_disease, median_prior_lines, pct_pod24, pct_double_refractory.
+- Core baseline covariates: n_enrolled, median_age_years, age_iqr_low/high, pct_age_gte_65, pct_male, pct_female, pct_white, pct_asian, pct_black, pct_other_or_unknown_race, pct_ecog_0, pct_ecog_1, pct_ecog_0_1, pct_ecog_2_plus, pct_stage_3_4, pct_bulky_disease, median_prior_lines, pct_pod24, pct_double_refractory.
 - Core efficacy endpoints: median_followup_months, orr_pct, cr_pct, median_pfs_months, pfs_hr, median_os_months, os_hr, median_dor_months, median_dfs_or_efs_months, dfs_or_efs_hr.
 - Core safety: overall AE rates, SAEs, discontinuations, grade 5, and the AE table across all treatment arms.
 
