@@ -22,6 +22,7 @@ from app.exporter import (
     to_xlsx_bytes,
     trial_group_key,
 )
+from app.graph import resume_or_replay_review, save_workflow_snapshot
 from app.schemas import ExtractionPlan, HarmonizedStudy
 from app.watcher.models import (
     DiscoveredStudyRecord,
@@ -1037,24 +1038,26 @@ async def _finalize_selected_candidates(
         # Run LangGraph extraction workflow on the newly discovered full-text study
         thread_id = str(uuid.uuid4())
         try:
+            graph_input = {
+                "source_id": Path(saved_pdf_path).name if saved_pdf_path else cand.external_id,
+                "markdown": markdown,
+                "question": None if shared_plan else watch.extraction_question,
+                "extraction_plan": shared_plan.model_dump() if shared_plan else None,
+                "auto_plan": watch.auto_plan if (not shared_plan and not watch.extraction_question) else False,
+                "include_ae": watch.include_ae,
+                "max_chunks": 5,
+                "enable_gap_fill": True,
+                "gap_fill_attempts": 0,
+                "max_gap_fill_attempts": 1,
+                "retry_targets": ["metadata", "baseline", "endpoints", "ae"]
+                if watch.include_ae
+                else ["metadata", "baseline", "endpoints"],
+            }
             graph_result = await _pkg.extraction_graph.ainvoke(
-                {
-                    "source_id": Path(saved_pdf_path).name if saved_pdf_path else cand.external_id,
-                    "markdown": markdown,
-                    "question": None if shared_plan else watch.extraction_question,
-                    "extraction_plan": shared_plan.model_dump() if shared_plan else None,
-                    "auto_plan": watch.auto_plan if (not shared_plan and not watch.extraction_question) else False,
-                    "include_ae": watch.include_ae,
-                    "max_chunks": 5,
-                    "enable_gap_fill": True,
-                    "gap_fill_attempts": 0,
-                    "max_gap_fill_attempts": 1,
-                    "retry_targets": ["metadata", "baseline", "endpoints", "ae"]
-                    if watch.include_ae
-                    else ["metadata", "baseline", "endpoints"],
-                },
+                graph_input,
                 config={"configurable": {"thread_id": thread_id, "settings": settings}},
             )
+            save_workflow_snapshot(thread_id, {**graph_input, **graph_result}, settings)
             study_obj = HarmonizedStudy.model_validate(graph_result["study"])
             cohort_fus = [
                 c.endpoints.median_followup_months
@@ -1531,24 +1534,26 @@ async def extract_queued_watch_studies(
 
         thread_id = str(uuid.uuid4())
         try:
+            graph_input = {
+                "source_id": Path(saved_pdf_path).name if saved_pdf_path else rec.external_id,
+                "markdown": markdown,
+                "question": None if shared_plan else watch.extraction_question,
+                "extraction_plan": shared_plan.model_dump() if shared_plan else None,
+                "auto_plan": watch.auto_plan if (not shared_plan and not watch.extraction_question) else False,
+                "include_ae": watch.include_ae,
+                "max_chunks": 5,
+                "enable_gap_fill": True,
+                "gap_fill_attempts": 0,
+                "max_gap_fill_attempts": 1,
+                "retry_targets": ["metadata", "baseline", "endpoints", "ae"]
+                if watch.include_ae
+                else ["metadata", "baseline", "endpoints"],
+            }
             graph_result = await _pkg.extraction_graph.ainvoke(
-                {
-                    "source_id": Path(saved_pdf_path).name if saved_pdf_path else rec.external_id,
-                    "markdown": markdown,
-                    "question": None if shared_plan else watch.extraction_question,
-                    "extraction_plan": shared_plan.model_dump() if shared_plan else None,
-                    "auto_plan": watch.auto_plan if (not shared_plan and not watch.extraction_question) else False,
-                    "include_ae": watch.include_ae,
-                    "max_chunks": 5,
-                    "enable_gap_fill": True,
-                    "gap_fill_attempts": 0,
-                    "max_gap_fill_attempts": 1,
-                    "retry_targets": ["metadata", "baseline", "endpoints", "ae"]
-                    if watch.include_ae
-                    else ["metadata", "baseline", "endpoints"],
-                },
+                graph_input,
                 config={"configurable": {"thread_id": thread_id, "settings": settings}},
             )
+            save_workflow_snapshot(thread_id, {**graph_input, **graph_result}, settings)
             study_obj = HarmonizedStudy.model_validate(graph_result["study"])
             cohort_fus = [
                 c.endpoints.median_followup_months
@@ -1687,24 +1692,26 @@ async def extract_uploaded_pdf_for_watch(
 
     markdown = await _pkg.parse_pdf_cached(pdf_bytes, saved_path.name, settings)
     thread_id = str(uuid.uuid4())
+    graph_input = {
+        "source_id": saved_path.name,
+        "markdown": markdown,
+        "question": None if shared_plan else watch.extraction_question,
+        "extraction_plan": shared_plan.model_dump() if shared_plan else None,
+        "auto_plan": watch.auto_plan if (not shared_plan and not watch.extraction_question) else False,
+        "include_ae": watch.include_ae,
+        "max_chunks": 5,
+        "enable_gap_fill": True,
+        "gap_fill_attempts": 0,
+        "max_gap_fill_attempts": 1,
+        "retry_targets": ["metadata", "baseline", "endpoints", "ae"]
+        if watch.include_ae
+        else ["metadata", "baseline", "endpoints"],
+    }
     graph_result = await _pkg.extraction_graph.ainvoke(
-        {
-            "source_id": saved_path.name,
-            "markdown": markdown,
-            "question": None if shared_plan else watch.extraction_question,
-            "extraction_plan": shared_plan.model_dump() if shared_plan else None,
-            "auto_plan": watch.auto_plan if (not shared_plan and not watch.extraction_question) else False,
-            "include_ae": watch.include_ae,
-            "max_chunks": 5,
-            "enable_gap_fill": True,
-            "gap_fill_attempts": 0,
-            "max_gap_fill_attempts": 1,
-            "retry_targets": ["metadata", "baseline", "endpoints", "ae"]
-            if watch.include_ae
-            else ["metadata", "baseline", "endpoints"],
-        },
+        graph_input,
         config={"configurable": {"thread_id": thread_id, "settings": settings}},
     )
+    save_workflow_snapshot(thread_id, {**graph_input, **graph_result}, settings)
     study_obj = HarmonizedStudy.model_validate(graph_result["study"])
     cohort_fus = [
         c.endpoints.median_followup_months
@@ -1774,3 +1781,109 @@ async def extract_uploaded_pdf_for_watch(
             latest_only=(watch.readout_policy == "latest_only"),
         )
     return rec
+
+
+async def review_watch_study_with_feedback(
+    watch_id: str,
+    study_id: str,
+    feedback: str,
+    retry_targets: list[str],
+    store: StudyWatchStore,
+    settings: Settings,
+) -> DiscoveredStudyRecord:
+    """Re-run extraction on an extracted watch study using human-in-the-loop feedback and persist the updated record."""
+    watch = store.get_watch(watch_id)
+    if not watch:
+        raise ValueError(f"Watch '{watch_id}' not found")
+    rec = store.get_discovered(watch_id, study_id)
+    if not rec:
+        raise ValueError(f"Study '{study_id}' not found in watch '{watch_id}'")
+
+    thread_id = rec.thread_id or str(uuid.uuid4())
+    decision = {
+        "approved": False,
+        "feedback": feedback.strip(),
+        "retry_targets": retry_targets or ["metadata", "baseline", "endpoints", "ae"],
+    }
+
+    try:
+        result, _ = await resume_or_replay_review(thread_id, decision, settings)
+    except KeyError:
+        # Older extracted record without a persisted workflow snapshot -> reconstruct markdown from PDF / EPMC / CT.gov
+        markdown: str | None = None
+        if rec.pdf_path and Path(rec.pdf_path).exists():
+            pdf_file = Path(rec.pdf_path)
+            markdown = await _pkg.parse_pdf_cached(pdf_file.read_bytes(), pdf_file.name, settings)
+        if markdown is None:
+            pmcid: str | None = None
+            if rec.url and "/PMC/" in rec.url:
+                pmcid = rec.url.rstrip("/").split("/")[-1]
+            elif rec.external_id.upper().startswith("PMC"):
+                pmcid = rec.external_id.upper()
+            if pmcid:
+                markdown = await _pkg.fetch_europe_pmc_fulltext_markdown(pmcid)
+        if markdown is None and rec.nct_id:
+            markdown = await _pkg.fetch_clinicaltrials_study_markdown(rec.nct_id)
+        if not markdown or len(markdown.strip()) < 80:
+            raise ValueError(
+                "Could not locate full text (PDF, Europe PMC XML, or CT.gov results) to re-run this study. "
+                "Upload the PDF for this row first."
+            ) from None
+
+        shared_plan = watch.extraction_plan or (rec.study.plan if rec.study else None)
+        graph_input = {
+            "source_id": Path(rec.pdf_path).name if rec.pdf_path else rec.external_id,
+            "markdown": markdown,
+            "question": None if shared_plan else watch.extraction_question,
+            "extraction_plan": shared_plan.model_dump() if shared_plan else None,
+            "auto_plan": False if shared_plan else watch.auto_plan,
+            "include_ae": watch.include_ae,
+            "max_chunks": 7,
+            "enable_gap_fill": True,
+            "gap_fill_attempts": 0,
+            "max_gap_fill_attempts": 1,
+            "retry_targets": decision["retry_targets"],
+            "user_feedback": decision["feedback"],
+            "study": rec.study.model_dump() if rec.study else None,
+        }
+        result = await _pkg.extraction_graph.ainvoke(
+            graph_input,
+            config={"configurable": {"thread_id": thread_id, "settings": settings}},
+        )
+        save_workflow_snapshot(thread_id, {**graph_input, **result}, settings)
+
+    study_obj = HarmonizedStudy.model_validate(result["study"])
+    cohort_fus = [
+        c.endpoints.median_followup_months
+        for c in study_obj.cohorts
+        if c.endpoints.median_followup_months is not None
+    ]
+    resolved_fu = max(cohort_fus) if cohort_fus else rec.median_followup_months
+    resolved_readout = (
+        study_obj.metadata.readout_type
+        if study_obj.metadata.readout_type and study_obj.metadata.readout_type != "unspecified"
+        else rec.readout_type
+    )
+    updated = rec.model_copy(
+        update={
+            "nct_id": rec.nct_id or study_obj.metadata.nct_id,
+            "trial_name": _clean_optional_str(study_obj.metadata.trial_name) or rec.trial_name,
+            "readout_type": resolved_readout,
+            "readout_label": _clean_optional_str(study_obj.metadata.readout_label) or rec.readout_label,
+            "median_followup_months": resolved_fu,
+            "thread_id": thread_id,
+            "warnings": result.get("warnings", []),
+            "study": study_obj,
+            "extracted_at": _utc_now(),
+        }
+    )
+    store.save_discovered(updated)
+    latest_flags = store.recompute_latest_readouts(watch.id)
+    updated = updated.model_copy(update={"is_latest_readout": latest_flags.get(updated.id, updated.is_latest_readout)})
+    if watch.out_dir:
+        _write_watch_exports(
+            watch.out_dir,
+            store.list_discovered(watch.id, status="extracted"),
+            latest_only=(watch.readout_policy == "latest_only"),
+        )
+    return updated

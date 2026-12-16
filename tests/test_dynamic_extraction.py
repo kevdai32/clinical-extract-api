@@ -670,3 +670,121 @@ def test_subgroup_n_enrolled_inferred_from_n_patients_label_and_endpoint_total()
     # Subgroups must NOT inherit ITT median_age_years
     assert cohorts[0].covariates.median_age_years == 54.0
     assert all(c.covariates.median_age_years is None for c in cohorts[1:])
+
+
+def test_hitl_feedback_retrieves_target_chunk_and_survives_approve_or_restart(monkeypatch, tmp_path):
+    """HITL feedback pulls matching document sections, passes prior context, and keeps working after Approve or restart."""
+    from app.graph import extraction_graph
+    from app.schemas import DosingRegimen
+
+    test_settings = Settings(
+        plan_cache_dir=str(tmp_path / "plans"),
+        watcher_db_path=str(tmp_path / "watcher.db"),
+        enable_semantic_router=False,
+    )
+    app.dependency_overrides[get_settings] = lambda: test_settings
+
+    # Multi-section document where Figure 2 subgroup data lives in a distant chunk without standard efficacy keywords
+    filler = "\n\n".join(
+        f"## Efficacy Results Section {i}\n"
+        + ("Progression-free survival overall survival hazard ratio objective response rate complete response. " * 45)
+        for i in range(6)
+    )
+    markdown = (
+        "# CLEOPATRA Phase 3 Trial (NCT00567190)\n"
+        "First-line HER2-positive metastatic breast cancer. Pertuzumab arm N=402, median PFS 18.7 months.\n\n"
+        f"{filler}\n\n"
+        "## Appendix Figure 2 Forest Plot\n"
+        "In the estrogen receptor positive stratum (n=190), landmark 21.6 months was observed.\n"
+    )
+
+    async def mock_parse_pdf_cached(pdf_bytes, filename, settings):
+        return markdown
+
+    seen_endpoint_prompts: list[str] = []
+
+    async def mock_call_ollama(system_prompt, user_prompt, schema_cls, settings, **kwargs):
+        name = schema_cls.__name__
+        if name == "StudyMetadataExtraction":
+            return StudyMetadataExtraction(
+                metadata=StudyMetadata(nct_id="NCT00567190", trial_name="CLEOPATRA", phase="Phase 3"),
+                regimen=DosingRegimen(drug_name="Pertuzumab + Trastuzumab + Docetaxel"),
+            )
+        if name == "StudyAEExtraction":
+            return StudyAEExtraction(arms=[])
+        if "Baseline" in name:
+            return schema_cls.model_validate(
+                {"arms": [{"arm_name": "Pertuzumab", "covariates": {"n_enrolled": 402}}]}
+            )
+        if "Endpoints" in name:
+            seen_endpoint_prompts.append(user_prompt)
+            cohorts = [
+                {
+                    "arm_name": "Pertuzumab",
+                    "endpoints": {"median_pfs_months": {"value": 18.7}},
+                }
+            ]
+            if "Figure 2" in user_prompt and "21.6" in user_prompt:
+                cohorts.append(
+                    {
+                        "arm_name": "Pertuzumab",
+                        "population": "HR-positive subgroup (n=190)",
+                        "is_subgroup": True,
+                        "endpoints": {"median_pfs_months": {"value": 21.6}},
+                    }
+                )
+            return schema_cls.model_validate({"cohorts": cohorts})
+        raise AssertionError(f"Unexpected schema: {name}")
+
+    monkeypatch.setattr("app.main.parse_pdf_cached", mock_parse_pdf_cached)
+    monkeypatch.setattr("app.graph._call_ollama_structured", mock_call_ollama)
+
+    try:
+        # 1. Start extraction
+        start_resp = client.post(
+            "/v1/extract/study/start",
+            files={"file": ("cleopatra.pdf", b"%PDF-1.4 mock", "application/pdf")},
+            data={"auto_plan": "false", "enable_gap_fill": "false", "include_ae": "true"},
+        )
+        assert start_resp.status_code == 200
+        tid = start_resp.json()["thread_id"]
+        assert len(start_resp.json()["study"]["cohorts"]) == 1
+
+        # 2. First Approve & Download Excel (previously this consumed the interrupt and broke subsequent feedback!)
+        export_resp = client.post(
+            f"/v1/extract/study/{tid}/review",
+            json={"approved": True, "export_format": "xlsx"},
+        )
+        assert export_resp.status_code == 200
+        assert export_resp.content[:2] == b"PK"
+
+        # 3. Simulate server restart by clearing in-memory LangGraph checkpointer storage!
+        extraction_graph.checkpointer.storage.clear()
+
+        # 4. Now click "Re-run with Feedback" pointing to Figure 2 HR-positive subgroup -> MUST still work!
+        retry_resp = client.post(
+            f"/v1/extract/study/{tid}/review",
+            json={
+                "approved": False,
+                "feedback": "Also extract the HR-positive subgroup median PFS from Figure 2",
+                "retry_targets": ["metadata", "baseline", "endpoints", "ae"],
+            },
+        )
+        assert retry_resp.status_code == 200
+        retry_data = retry_resp.json()
+        assert retry_data["status"] == "needs_review"
+        assert len(retry_data["study"]["cohorts"]) == 2
+        assert retry_data["study"]["cohorts"][1]["endpoints"]["median_pfs_months"]["value"] == 21.6
+        # Verify feedback-driven retrieval actually pulled Figure 2 AND included PREVIOUS EXTRACTION summary
+        assert "USER CORRECTION FEEDBACK" in seen_endpoint_prompts[-1]
+        assert "PREVIOUS EXTRACTION SUMMARY" in seen_endpoint_prompts[-1]
+        assert "Appendix Figure 2 Forest Plot" in seen_endpoint_prompts[-1]
+
+        # 5. Unknown thread_id returns clean 404 (not 502 KeyError: 'markdown')
+        missing = client.post(
+            "/v1/extract/study/does-not-exist/review",
+            json={"approved": False, "feedback": "Fix PFS"},
+        )
+        assert missing.status_code == 404
+    finally:
+        app.dependency_overrides.clear()

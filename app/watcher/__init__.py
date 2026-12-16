@@ -37,6 +37,7 @@ from app.watcher.runner import (
     get_watch_progress,
     is_watch_cancelled,
     request_watch_cancel,
+    review_watch_study_with_feedback,
     run_watch_cycle,
 )
 from app.watcher.screening import (
@@ -141,6 +142,7 @@ __all__ = [
     "parse_pdf_cached",
     "prefilter_candidate_rules",
     "request_watch_cancel",
+    "review_watch_study_with_feedback",
     "route_study_types",
     "run_watch_cycle",
     "scan_local_folder_candidates",

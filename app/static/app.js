@@ -1310,12 +1310,67 @@ function renderStudyTablesHtml(study, warnings = []) {
   return metaHtml + effHtml + baseHtml + aeHtml;
 }
 
-function openStudyDrawer(rec) {
+function openStudyDrawer(rec, updatedBadge = false) {
   document.getElementById("drawerTitle").textContent = rec.trial_name || rec.title || rec.external_id;
   document.getElementById("drawerSub").textContent = `${rec.journal || rec.source} · ${rec.pub_date || ""} · ${rec.nct_id || rec.external_id}`;
   const body = document.getElementById("drawerBody");
   if (rec.study) {
-    body.innerHTML = renderStudyTablesHtml(rec.study, rec.warnings || []);
+    body.innerHTML = `
+      ${updatedBadge ? `<div class="banner ok" style="margin-bottom:12px;"><span>Extraction updated with your feedback and saved to this watch.</span></div>` : ""}
+      ${renderStudyTablesHtml(rec.study, rec.warnings || [])}
+      <div class="section-heading">Need a Correction? (Human-in-the-Loop Retry)</div>
+      <div class="btn-group">
+        <input id="drawerFeedbackInput" type="text" placeholder="e.g., Fix median OS or extract HR+ subgroup PFS from Figure 2" style="flex:1;min-width:240px;" />
+        <button id="btnDrawerRetryFeedback" class="btn btn-accent btn-sm" type="button">Re-run with Feedback</button>
+      </div>
+      <div id="drawerFeedbackStatus" class="study-sub" style="margin-top:8px;"></div>
+    `;
+    const inp = document.getElementById("drawerFeedbackInput");
+    const btn = document.getElementById("btnDrawerRetryFeedback");
+    const statusEl = document.getElementById("drawerFeedbackStatus");
+    const submitDrawerRetry = async () => {
+      const feedback = (inp?.value || "").trim();
+      if (!feedback) {
+        if (statusEl) statusEl.innerHTML = `<span style="color:var(--warning)">Enter what you want corrected or added first.</span>`;
+        inp?.focus();
+        return;
+      }
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Re-running…";
+      }
+      if (inp) inp.disabled = true;
+      if (statusEl) {
+        statusEl.innerHTML = `<span class="spinner"></span> Re-running extraction with your feedback (retrieving relevant sections &amp; re-extracting)…`;
+      }
+      try {
+        const updatedRec = await apiJson(`/v1/watches/${rec.watch_id}/studies/${rec.id}/review`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            approved: false,
+            feedback,
+            retry_targets: ["metadata", "baseline", "endpoints", "ae"],
+          }),
+        });
+        await loadWatchStudies(rec.watch_id);
+        openStudyDrawer(updatedRec, true);
+      } catch (err) {
+        if (statusEl) statusEl.innerHTML = `<span style="color:var(--danger)">Retry failed: ${esc(err.message)}</span>`;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Re-run with Feedback";
+        }
+        if (inp) inp.disabled = false;
+      }
+    };
+    btn?.addEventListener("click", submitDrawerRetry);
+    inp?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitDrawerRetry();
+      }
+    });
   } else {
     body.innerHTML = `<div class="empty-state">This study has not been extracted yet.</div>`;
   }
@@ -1395,7 +1450,7 @@ async function runPdfExtractions() {
   btn.disabled = false;
 }
 
-function renderPdfResultCard(cardId, filename, res) {
+function renderPdfResultCard(cardId, filename, res, updatedBadge = false) {
   const card = document.getElementById(cardId);
   const tid = res.thread_id;
   const indKey = res.study?.triage?.indication_key || res.study?.plan?.indication_key;
@@ -1403,7 +1458,7 @@ function renderPdfResultCard(cardId, filename, res) {
   card.innerHTML = `
     <div class="card-header">
       <div>
-        <h3 class="card-title">${esc(res.study?.metadata?.trial_name || filename)}</h3>
+        <h3 class="card-title">${esc(res.study?.metadata?.trial_name || filename)} ${updatedBadge ? `<span class="pill ok" style="margin-left:6px;">Updated with feedback</span>` : ""}</h3>
         <div class="study-sub">${esc(filename)}${indKey ? ` · Indication bucket: <strong>${esc(indKey)}</strong>` : ""}</div>
       </div>
       <div class="btn-group">
@@ -1418,6 +1473,7 @@ function renderPdfResultCard(cardId, filename, res) {
         <input type="text" class="feedback-input" placeholder="e.g., Also extract the HR-positive subgroup median PFS from Figure 2" style="flex:1;min-width:260px;" />
         <button class="btn btn-accent btn-sm btn-retry-feedback" type="button">Re-run with Feedback</button>
       </div>
+      <div class="feedback-status study-sub" style="margin-top:8px;"></div>
     </div>
   `;
 
@@ -1447,9 +1503,27 @@ function renderPdfResultCard(cardId, filename, res) {
     });
   });
 
-  card.querySelector(".btn-retry-feedback")?.addEventListener("click", async () => {
-    const feedback = card.querySelector(".feedback-input").value.trim();
-    if (!feedback) return;
+  const feedbackInput = card.querySelector(".feedback-input");
+  const retryBtn = card.querySelector(".btn-retry-feedback");
+  const statusEl = card.querySelector(".feedback-status");
+
+  const runFeedbackRetry = async () => {
+    const feedback = (feedbackInput?.value || "").trim();
+    if (!feedback) {
+      if (statusEl) {
+        statusEl.innerHTML = `<span style="color:var(--warning)">Enter what you want corrected or added before clicking Re-run with Feedback.</span>`;
+      }
+      feedbackInput?.focus();
+      return;
+    }
+    if (retryBtn) {
+      retryBtn.disabled = true;
+      retryBtn.textContent = "Re-running…";
+    }
+    if (feedbackInput) feedbackInput.disabled = true;
+    if (statusEl) {
+      statusEl.innerHTML = `<span class="spinner"></span> Re-running extraction with your feedback (searching relevant sections &amp; re-extracting)…`;
+    }
     showBanner(`<span class="spinner"></span> Re-running extraction with your feedback…`, "info", true);
     try {
       const updated = await apiJson(`/v1/extract/study/${tid}/review`, {
@@ -1461,10 +1535,26 @@ function renderPdfResultCard(cardId, filename, res) {
           retry_targets: ["metadata", "baseline", "endpoints", "ae"],
         }),
       });
-      renderPdfResultCard(cardId, filename, updated);
+      renderPdfResultCard(cardId, filename, updated, true);
       showBanner("Extraction updated with your feedback.", "ok");
     } catch (err) {
-      showBanner(`Retry failed: ${esc(err.message)}`, "danger");
+      if (statusEl) {
+        statusEl.innerHTML = `<span style="color:var(--danger)">Retry failed: ${esc(err.message)}</span>`;
+      }
+      showBanner(`Retry failed: ${esc(err.message)}`, "danger", true);
+      if (retryBtn) {
+        retryBtn.disabled = false;
+        retryBtn.textContent = "Re-run with Feedback";
+      }
+      if (feedbackInput) feedbackInput.disabled = false;
+    }
+  };
+
+  retryBtn?.addEventListener("click", runFeedbackRetry);
+  feedbackInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runFeedbackRetry();
     }
   });
 }

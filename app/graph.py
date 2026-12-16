@@ -1,6 +1,9 @@
 import asyncio
+import json
 import logging
 import re
+import uuid
+from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 from langchain_core.runnables import RunnableConfig
@@ -136,6 +139,109 @@ def _merge_indices(existing: list[int] | None, new_indices: list[int]) -> list[i
 def _join_chunks(chunks: list[str], indices: list[int]) -> str:
     valid = sorted({i for i in indices if 0 <= i < len(chunks)})
     return "\n\n---\n\n".join(chunks[i] for i in valid)
+
+
+_FEEDBACK_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "also", "please", "extract",
+        "check", "fix", "add", "update", "include", "missing", "wrong", "value", "values",
+        "should", "instead", "more", "data", "rate", "rates", "patients", "study", "trial",
+    }
+)
+
+
+def _extract_feedback_search_terms(feedback: str | None) -> list[str]:
+    """Pull salient clinical/table/figure keywords from user HITL feedback to guide chunk retrieval."""
+    if not feedback or not feedback.strip():
+        return []
+    terms: list[str] = []
+    # Preserve explicit Table / Figure references like "Figure 2", "Table S3", "Table 1"
+    for ref in re.findall(r"\b(?:figure|fig\.?|table|appendix|supplement(?:ary)?)\s*[a-z0-9.-]*", feedback, re.IGNORECASE):
+        cleaned = ref.strip()
+        if cleaned and cleaned not in terms:
+            terms.append(cleaned)
+    # Extract domain tokens (biomarkers, endpoints, AEs, subgroup labels)
+    for tok in re.findall(r"[A-Za-z0-9]+(?:[+-][A-Za-z0-9]+)*[+-]?", feedback):
+        low = tok.lower()
+        if len(low) >= 3 and low not in _FEEDBACK_STOPWORDS and tok not in terms:
+            terms.append(tok)
+    return terms[:12]
+
+
+def _compact_previous_study_summary(study_raw: dict | None) -> str:
+    """Build a short, token-friendly snapshot of the prior extraction so HITL retries preserve accurate fields."""
+    if not study_raw:
+        return ""
+    try:
+        study = HarmonizedStudy.model_validate(study_raw)
+    except ValueError:
+        return ""
+    compact_cohorts: list[dict[str, Any]] = []
+    for c in study.cohorts[:8]:
+        ep = c.endpoints
+        compact_cohorts.append(
+            {
+                "arm_name": c.arm_name,
+                "is_subgroup": c.is_subgroup,
+                "n_enrolled": c.covariates.n_enrolled,
+                "median_age": c.covariates.median_age_years,
+                "orr": ep.orr_pct.value if ep.orr_pct else None,
+                "median_pfs": ep.median_pfs_months.value if ep.median_pfs_months else None,
+                "pfs_hr": ep.pfs_hr.hr if ep.pfs_hr else None,
+                "median_os": ep.median_os_months.value if ep.median_os_months else None,
+                "os_hr": ep.os_hr.hr if ep.os_hr else None,
+                "n_ae_terms": len(c.safety.events) if c.safety else 0,
+            }
+        )
+    summary = {
+        "trial_name": study.metadata.trial_name,
+        "nct_id": study.metadata.nct_id,
+        "readout_type": study.metadata.readout_type,
+        "cohorts": compact_cohorts,
+    }
+    return json.dumps(summary, separators=(",", ":"))[:1600]
+
+
+def _workflow_snapshot_path(thread_id: str, settings: Settings) -> Path:
+    safe_id = re.sub(r"[^a-zA-Z0-9._-]+", "_", thread_id)
+    base_dir = Path(settings.plan_cache_dir).expanduser().parent / "workflows"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    return base_dir / f"{safe_id}.json"
+
+
+def save_workflow_snapshot(thread_id: str, state: dict[str, Any], settings: Settings) -> None:
+    """Persist extraction workflow state to disk so HITL feedback survives approvals and server restarts."""
+    snapshot = {
+        "thread_id": thread_id,
+        "source_id": state.get("source_id"),
+        "markdown": state.get("markdown"),
+        "query": state.get("query"),
+        "question": state.get("question"),
+        "auto_plan": state.get("auto_plan", False),
+        "triage": state.get("triage"),
+        "extraction_plan": state.get("extraction_plan"),
+        "include_ae": state.get("include_ae", True),
+        "max_chunks": state.get("max_chunks", 5),
+        "enable_gap_fill": state.get("enable_gap_fill", True),
+        "seen_chunks": state.get("seen_chunks") or {},
+        "study": state.get("study"),
+        "warnings": state.get("warnings") or [],
+        "gap_fill_notes": state.get("gap_fill_notes") or [],
+    }
+    try:
+        _workflow_snapshot_path(thread_id, settings).write_text(json.dumps(snapshot), encoding="utf-8")
+    except OSError as exc:
+        logger.debug("Could not persist workflow snapshot %s: %s", thread_id, exc)
+
+
+def load_workflow_snapshot(thread_id: str, settings: Settings) -> dict[str, Any] | None:
+    path = _workflow_snapshot_path(thread_id, settings)
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 def _arm_tokens(text: str | None) -> set[str]:
@@ -289,11 +395,23 @@ async def extract_node(state: ExtractionState, config: RunnableConfig) -> Extrac
     if state.get("include_ae") and "ae_res" not in state:
         targets.add("ae")
 
-    feedback_block = (
-        f"\nUSER CORRECTION FEEDBACK (fix these issues): {state['user_feedback']}\n"
-        if state.get("user_feedback")
-        else ""
+    user_feedback = (state.get("user_feedback") or "").strip()
+    feedback_terms = _extract_feedback_search_terms(user_feedback)
+    feedback_hit_indices = (
+        search_chunks_by_terms(chunks, feedback_terms, max_hits=3) if feedback_terms else []
     )
+    prev_summary = _compact_previous_study_summary(state.get("study")) if user_feedback else ""
+    feedback_block = ""
+    if user_feedback:
+        feedback_block = (
+            f"\nUSER CORRECTION FEEDBACK (HIGHEST PRIORITY — apply every requested correction/addition):\n"
+            f"{user_feedback}\n"
+        )
+        if prev_summary:
+            feedback_block += (
+                f"PREVIOUS EXTRACTION SUMMARY (preserve accurate values and fix/add what the user requested):\n"
+                f"{prev_summary}\n"
+            )
     arm_hint = (
         f"\nEXPECTED TREATMENT ARMS/COHORTS FROM ABSTRACT: {', '.join(triage.expected_arms)}\n"
         if triage and triage.expected_arms
@@ -303,8 +421,16 @@ async def extract_node(state: ExtractionState, config: RunnableConfig) -> Extrac
     seen: dict[str, list[int]] = dict(state.get("seen_chunks") or {})
     tasks: dict[str, asyncio.Task[Any]] = {}
 
+    def _branch_indices(branch: str) -> list[int]:
+        q = f"{queries[branch]} {user_feedback}".strip() if user_feedback else queries[branch]
+        base = select_chunk_indices(chunks, q, max(2, max_chunks - 2))
+        merged = _merge_indices([0], base)
+        if feedback_hit_indices:
+            merged = _merge_indices(merged, feedback_hit_indices)
+        return merged
+
     if "metadata" in targets:
-        m_idx = _merge_indices([0], select_chunk_indices(chunks, queries["metadata"], max(2, max_chunks - 2)))
+        m_idx = _branch_indices("metadata")
         seen["metadata"] = _merge_indices(seen.get("metadata"), m_idx)
         m_ctx = _join_chunks(chunks, m_idx)
         tasks["metadata"] = asyncio.create_task(
@@ -317,7 +443,7 @@ async def extract_node(state: ExtractionState, config: RunnableConfig) -> Extrac
         )
 
     if "baseline" in targets:
-        b_idx = _merge_indices([0], select_chunk_indices(chunks, queries["baseline"], max(2, max_chunks - 2)))
+        b_idx = _branch_indices("baseline")
         seen["baseline"] = _merge_indices(seen.get("baseline"), b_idx)
         b_ctx = _join_chunks(chunks, b_idx)
         baseline_prompt, baseline_schema = build_baseline_prompt_and_schema(plan)
@@ -331,7 +457,7 @@ async def extract_node(state: ExtractionState, config: RunnableConfig) -> Extrac
         )
 
     if "endpoints" in targets:
-        e_idx = _merge_indices([0], select_chunk_indices(chunks, queries["endpoints"], max(2, max_chunks - 2)))
+        e_idx = _branch_indices("endpoints")
         seen["endpoints"] = _merge_indices(seen.get("endpoints"), e_idx)
         e_ctx = _join_chunks(chunks, e_idx)
         endpoints_prompt, endpoints_schema = build_endpoints_prompt_and_schema(plan)
@@ -346,7 +472,7 @@ async def extract_node(state: ExtractionState, config: RunnableConfig) -> Extrac
         )
 
     if "ae" in targets:
-        ae_idx = _merge_indices([0], select_chunk_indices(chunks, queries["ae"], max(2, max_chunks - 2)))
+        ae_idx = _branch_indices("ae")
         seen["ae"] = _merge_indices(seen.get("ae"), ae_idx)
         ae_ctx = _join_chunks(chunks, ae_idx)
         ae_prompt = build_ae_prompt(plan)
@@ -1060,3 +1186,73 @@ def build_extraction_graph():
 
 
 extraction_graph = build_extraction_graph()
+
+
+async def resume_or_replay_review(
+    thread_id: str,
+    decision: dict[str, Any],
+    settings: Settings,
+) -> tuple[dict[str, Any], bool]:
+    """Resume a paused HITL thread, or seamlessly replay from persisted snapshot after approval/restart.
+
+    Returns `(result_state, is_paused_for_review)`.
+    Raises `KeyError` if `thread_id` is unknown in both memory and persisted disk snapshots.
+    """
+    config = {"configurable": {"thread_id": thread_id, "settings": settings}}
+    live_state = await extraction_graph.aget_state(config)
+    has_live_interrupt = bool(live_state and live_state.next)
+
+    if has_live_interrupt:
+        result = await extraction_graph.ainvoke(Command(resume=decision), config=config)
+        # Persist updated state snapshot so future retries/exports survive approval or restarts
+        merged_snapshot = dict(live_state.values or {})
+        merged_snapshot.update(result)
+        if merged_snapshot.get("markdown"):
+            save_workflow_snapshot(thread_id, merged_snapshot, settings)
+        return result, ("__interrupt__" in result)
+
+    # Not paused in MemorySaver (either already approved/exported earlier, or process restarted):
+    # fall back to the persisted disk snapshot (or completed MemorySaver state).
+    snapshot = load_workflow_snapshot(thread_id, settings) or (
+        dict(live_state.values) if (live_state and live_state.values and live_state.values.get("study")) else None
+    )
+    if not snapshot:
+        raise KeyError(f"Extraction session '{thread_id}' not found")
+
+    if decision.get("approved", False):
+        return snapshot, False
+
+    # Re-run extraction cleanly with the user's feedback using the persisted markdown & plan
+    if not snapshot.get("markdown"):
+        raise KeyError(f"Extraction session '{thread_id}' has no saved document text for retry")
+
+    replay_tid = f"{thread_id}:retry:{uuid.uuid4().hex[:8]}"
+    replay_targets = decision.get("retry_targets") or (
+        ["metadata", "baseline", "endpoints", "ae"]
+        if snapshot.get("include_ae", True)
+        else ["metadata", "baseline", "endpoints"]
+    )
+    replay_input: ExtractionState = {
+        "source_id": snapshot["source_id"],
+        "markdown": snapshot["markdown"],
+        "query": snapshot.get("query"),
+        "question": snapshot.get("question"),
+        "auto_plan": False if snapshot.get("extraction_plan") else bool(snapshot.get("auto_plan", False)),
+        "triage": snapshot.get("triage"),
+        "extraction_plan": snapshot.get("extraction_plan"),
+        "include_ae": bool(snapshot.get("include_ae", True)),
+        "max_chunks": int(snapshot.get("max_chunks", 5)) + 2,
+        "enable_gap_fill": bool(snapshot.get("enable_gap_fill", True)),
+        "gap_fill_attempts": 0,
+        "max_gap_fill_attempts": 1,
+        "retry_targets": replay_targets,
+        "user_feedback": decision.get("feedback"),
+        "study": snapshot.get("study"),
+    }
+    result = await extraction_graph.ainvoke(
+        replay_input,
+        config={"configurable": {"thread_id": replay_tid, "settings": settings}},
+    )
+    merged_snapshot = {**snapshot, **result, "max_chunks": replay_input["max_chunks"]}
+    save_workflow_snapshot(thread_id, merged_snapshot, settings)
+    return merged_snapshot, True

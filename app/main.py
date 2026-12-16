@@ -12,7 +12,6 @@ import httpx
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from langgraph.types import Command
 
 from app.config import (
     LLMConfigUpdateRequest,
@@ -27,7 +26,7 @@ from app.config import (
 )
 from app.exporter import flatten_study, to_csv_bytes, to_xlsx_bytes
 from app.extractor import extract_chunk
-from app.graph import extraction_graph
+from app.graph import extraction_graph, resume_or_replay_review, save_workflow_snapshot
 from app.harmonizer import clear_model_discovery_cache, discover_provider_models
 from app.mcp_server import handle_mcp_message
 from app.ocr import parse_pdf_cached
@@ -59,6 +58,7 @@ from app.watcher import (
     generate_watch_query_from_indication,
     get_watch_progress,
     request_watch_cancel,
+    review_watch_study_with_feedback,
     run_watch_cycle,
 )
 
@@ -428,25 +428,27 @@ async def start_study_extraction(
     try:
         pdf_bytes = await file.read()
         markdown = await parse_pdf_cached(pdf_bytes, file.filename, settings)
+        initial_state = {
+            "source_id": file.filename,
+            "markdown": markdown,
+            "query": query,
+            "question": question,
+            "extraction_plan": parsed_plan,
+            "auto_plan": auto_plan,
+            "include_ae": include_ae,
+            "max_chunks": max_chunks,
+            "enable_gap_fill": enable_gap_fill,
+            "gap_fill_attempts": 0,
+            "max_gap_fill_attempts": 1,
+            "retry_targets": ["metadata", "baseline", "endpoints", "ae"]
+            if include_ae
+            else ["metadata", "baseline", "endpoints"],
+        }
         result = await extraction_graph.ainvoke(
-            {
-                "source_id": file.filename,
-                "markdown": markdown,
-                "query": query,
-                "question": question,
-                "extraction_plan": parsed_plan,
-                "auto_plan": auto_plan,
-                "include_ae": include_ae,
-                "max_chunks": max_chunks,
-                "enable_gap_fill": enable_gap_fill,
-                "gap_fill_attempts": 0,
-                "max_gap_fill_attempts": 1,
-                "retry_targets": ["metadata", "baseline", "endpoints", "ae"]
-                if include_ae
-                else ["metadata", "baseline", "endpoints"],
-            },
+            initial_state,
             config={"configurable": {"thread_id": thread_id, "settings": settings}},
         )
+        save_workflow_snapshot(thread_id, {**initial_state, **result}, settings)
     except Exception as exc:
         logger.exception("Workflow start failed for %s", file.filename)
         raise HTTPException(
@@ -471,18 +473,21 @@ async def review_study_extraction(
     settings: Annotated[Settings, Depends(get_settings)],
 ):
     try:
-        result = await extraction_graph.ainvoke(
-            Command(resume=body.model_dump()),
-            config={"configurable": {"thread_id": thread_id, "settings": settings}},
-        )
+        result, is_paused = await resume_or_replay_review(thread_id, body.model_dump(), settings)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Extraction session '{thread_id}' not found (re-upload the PDF to start a new review session).",
+        ) from exc
     except Exception as exc:
+        logger.exception("Workflow review failed for thread %s", thread_id)
         raise HTTPException(status_code=502, detail=f"Workflow review failed: {exc}") from exc
 
     study = HarmonizedStudy.model_validate(result["study"])
     source_id = result["source_id"]
 
     # Still paused after a retry -> return updated draft for review
-    if "__interrupt__" in result:
+    if is_paused:
         return WorkflowResponse(
             thread_id=thread_id,
             source_id=source_id,
@@ -884,6 +889,33 @@ async def update_watch_study_status(
     store.save_discovered(updated)
     latest_flags = store.recompute_latest_readouts(watch_id)
     return updated.model_copy(update={"is_latest_readout": latest_flags.get(updated.id, updated.is_latest_readout)})
+
+
+@app.post("/v1/watches/{watch_id}/studies/{study_id}/review", response_model=DiscoveredStudyRecord)
+async def review_watch_study(
+    watch_id: str,
+    study_id: str,
+    body: ReviewRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> DiscoveredStudyRecord:
+    """Human-in-the-loop re-extraction with correction feedback for a watch study."""
+    if not body.feedback or not body.feedback.strip():
+        raise HTTPException(status_code=422, detail="feedback is required to re-run extraction")
+    store = _get_watch_store(settings)
+    try:
+        return await review_watch_study_with_feedback(
+            watch_id=watch_id,
+            study_id=study_id,
+            feedback=body.feedback,
+            retry_targets=body.retry_targets,
+            store=store,
+            settings=settings,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Watch study HITL review failed for %s/%s", watch_id, study_id)
+        raise HTTPException(status_code=502, detail=f"Watch study review failed: {exc}") from exc
 
 
 @app.delete("/v1/watches/{watch_id}/studies")
