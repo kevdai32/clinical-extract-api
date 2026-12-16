@@ -1419,6 +1419,22 @@ function closeStudyDrawer() {
 // Quick PDF Extractor Tab
 // ---------------------------------------------------------------------------
 
+function addSelectedPdfFiles(files) {
+  const existingKeys = new Set(
+    state.selectedPdfFiles.map((f) => `${f.name}|${f.size}|${f.lastModified}`)
+  );
+  const uniqueNew = files.filter((f) => {
+    const key = `${f.name}|${f.size}|${f.lastModified}`;
+    if (existingKeys.has(key)) return false;
+    existingKeys.add(key);
+    return true;
+  });
+  if (uniqueNew.length) {
+    state.selectedPdfFiles = [...state.selectedPdfFiles, ...uniqueNew];
+    renderSelectedFiles();
+  }
+}
+
 function renderSelectedFiles() {
   const host = document.getElementById("selectedFilesList");
   const btn = document.getElementById("btnRunPdfExtract");
@@ -1429,8 +1445,33 @@ function renderSelectedFiles() {
   }
   btn.disabled = false;
   host.innerHTML = state.selectedPdfFiles
-    .map((f) => `<span class="pill info">${esc(f.name)} (${Math.max(1, Math.round(f.size / 1024))} KB)</span>`)
+    .map(
+      (f, idx) => `
+        <span class="pill info pill-file">
+          <span>${esc(f.name)} (${Math.max(1, Math.round(f.size / 1024))} KB)</span>
+          <button
+            type="button"
+            class="pill-remove"
+            data-remove-pdf-idx="${idx}"
+            aria-label="Remove ${esc(f.name)}"
+            title="Remove from queue"
+          >&times;</button>
+        </span>
+      `
+    )
     .join("");
+
+  host.querySelectorAll("[data-remove-pdf-idx]").forEach((rmBtn) => {
+    rmBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = Number(rmBtn.dataset.removePdfIdx);
+      if (!Number.isNaN(idx) && idx >= 0 && idx < state.selectedPdfFiles.length) {
+        state.selectedPdfFiles = state.selectedPdfFiles.filter((_, i) => i !== idx);
+        renderSelectedFiles();
+      }
+    });
+  });
 }
 
 async function runPdfExtractions() {
@@ -1799,7 +1840,10 @@ document.addEventListener("DOMContentLoaded", () => {
   // Quick PDF Dropzone
   const dz = document.getElementById("pdfDropzone");
   const fileIn = document.getElementById("pdfFileInput");
-  dz.addEventListener("click", () => fileIn.click());
+  dz.addEventListener("click", (e) => {
+    if (e.target.closest("[data-remove-pdf-idx], .pill-remove")) return;
+    fileIn.click();
+  });
   dz.addEventListener("dragover", (e) => {
     e.preventDefault();
     dz.classList.add("dragover");
@@ -1810,15 +1854,13 @@ document.addEventListener("DOMContentLoaded", () => {
     dz.classList.remove("dragover");
     const dropped = [...(e.dataTransfer?.files || [])].filter((f) => f.name.toLowerCase().endsWith(".pdf"));
     if (dropped.length) {
-      state.selectedPdfFiles = [...state.selectedPdfFiles, ...dropped];
-      renderSelectedFiles();
+      addSelectedPdfFiles(dropped);
     }
   });
   fileIn.addEventListener("change", () => {
     const picked = [...(fileIn.files || [])];
     if (picked.length) {
-      state.selectedPdfFiles = [...state.selectedPdfFiles, ...picked];
-      renderSelectedFiles();
+      addSelectedPdfFiles(picked);
     }
     fileIn.value = "";
   });
