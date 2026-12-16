@@ -106,8 +106,8 @@ def _study_to_eval_fields(study: HarmonizedStudy) -> dict[str, Any]:
     ae_any: float | None = None
     ae_g34: float | None = None
     if primary and primary.safety and primary.safety.events:
-        any_vals = [e.any_grade_pct for e in primary.safety.events if e.any_grade_pct is not None]
-        g34_vals = [e.grade_3_4_pct for e in primary.safety.events if e.grade_3_4_pct is not None]
+        any_vals = [e.pct_any_grade for e in primary.safety.events if e.pct_any_grade is not None]
+        g34_vals = [e.pct_grade_3_4 for e in primary.safety.events if e.pct_grade_3_4 is not None]
         ae_any = max(any_vals) if any_vals else None
         ae_g34 = max(g34_vals) if g34_vals else None
     if primary and primary.safety:
@@ -122,7 +122,7 @@ def _study_to_eval_fields(study: HarmonizedStudy) -> dict[str, Any]:
         "phase": meta.phase or study.phase,
         "n_enrolled": primary.covariates.n_enrolled if primary else None,
         "median_age_years": primary.covariates.median_age_years if primary else None,
-        "orr_pct": primary.endpoints.orr.value if (primary and primary.endpoints.orr) else None,
+        "orr_pct": primary.endpoints.orr_pct.value if (primary and primary.endpoints.orr_pct) else None,
         "median_pfs_months": primary.endpoints.median_pfs_months.value
         if (primary and primary.endpoints.median_pfs_months)
         else None,
