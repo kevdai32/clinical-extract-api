@@ -10,7 +10,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 COPY app ./app
 
-FROM python:3.12-slim-bookworm AS runtime
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS runtime
 
 RUN useradd --create-home --shell /bin/bash appuser
 
